@@ -94,20 +94,23 @@ Every pull request is tested and built on Windows, macOS and Linux by `.github/w
 4. Your context window is sized to your RAM: 8K default, 16K on 16GB machines, 32K on 32GB+
 5. The best model for this machine is picked. Any `.gguf` you drop in `.system/` is considered: `facts` keeps the models that fit your memory (RAM + NVIDIA VRAM; on Macs, free memory), benchmarks up to 3 on GPU vs CPU, and runs the biggest one that does at least 5 tokens/sec (Intel Macs: the smallest that does). The first launch on a new computer takes 30-90 seconds per model — it can look frozen, it is not. If every model is too big or too slow, it stops and tells you to add a smaller one. The pick is cached per computer in `.system/.model-choice-<PC>.txt`; delete it to force a re-test.
 6. The engine (`llama-server`) loads the model on `127.0.0.1` only, with a fresh access key each launch (10-60 seconds)
-7. `>` prompt appears — start asking questions. `/clear` starts over, `/exit` quits
+7. `AI READY` and the `>` prompt appear — start asking questions. `/clear` starts over, `/exit` quits; `/sources`, `/reindex` and `/rag on|off` work with your documents (below)
 
 ### Ask your documents (RAG)
 
-Put `.txt` and `.md` files in the `data/` folder on the drive (subfolders are fine). On the next launch `facts` reads them and uses the best-matching passages to answer your questions, and lists the files it used under each answer (`Sources: [1] notes.md`). Questions that match nothing are answered from the model's general knowledge, and it says so.
+Put `.txt`, `.md` and `.pdf` files in the `data/` folder on the drive (subfolders are fine). On the next launch `facts` reads them and uses the best-matching passages to answer your questions, and lists the files (and PDF pages) it used under each answer (`Sources: [1] report.pdf p.4, [2] notes.md`). Questions that match nothing are answered from the model's general knowledge, and it says so.
 
 - **Needs:** an embedding model in `.system/embed/` (see Required Downloads) and 8GB+ RAM. Without either, `facts` runs plain chat and prints why. Any GGUF embedding model works; with several, `bge-small-en-v1.5` is used if present, else the smallest.
 - **What is saved:** this is the one exception to zero-log. To search your documents, `facts` keeps text passages from them plus their embeddings in `.system/rag/index.bin` on the drive. Before the first index it asks, and nothing is saved unless you type `yes`. Every launch prints `RAG index: N chunks from M files (stored on this drive)`.
 - **What is not saved:** your questions, the answers and the passages pulled for them stay in memory only, as before.
-- **Updating:** new and edited files are indexed at launch; removed files drop out of the index. Emptying `data/` deletes the index.
+- **PDFs:** text is read page by page, so answers cite the page. Scanned PDFs (pictures of pages, no text) and damaged or password-protected ones are skipped, and every launch lists them: `[WARNING] Skipped data/scan.pdf: no text in this PDF (a scan? facts can't read images)`.
+- **Updating:** new and edited files are indexed at launch, or mid-chat with `/reindex`; removed files drop out of the index. Emptying `data/` deletes the index.
+- **Commands:** `/sources` shows the passages behind the last answer (file, page, match score, first words). `/rag off` / `/rag on` stop and resume using your documents for the session; `/rag` says which is on.
+- **Save nothing:** start with `--ram-index` (for example `WindowsLaunch.bat --ram-index`, `bash LinuxLaunch.sh --ram-index`) to build the index in memory every launch and write nothing to the drive. No consent question; the status line says `(in memory only, not saved)`. An index saved earlier is left as it is.
 - **Deleting:** run `facts --forget` (for example `.system\facts-windows.exe --forget`) to delete `.system/rag/`. Your files in `data/` are not touched.
-- Anyone holding the drive can read `data/` and the index. Encryption is planned for a later version.
+- Anyone holding the drive can read `data/` and the index. Optional passphrase encryption is planned for the next version.
 
-Thinking mode is OFF by default for fast, direct answers. Enabling it (and raising the context size) is documented in `A GUIDE/READ_ME_FIRST.txt` under ADVANCED TWEAKS.
+Thinking mode is OFF for fast, direct answers. It and the context size are set in the launcher's source (`facts-rs/src/main.rs`); `A GUIDE/READ_ME_FIRST.txt` explains the trade-offs under ADVANCED TWEAKS.
 
 ## What's In the Box
 
@@ -117,7 +120,7 @@ facts (v1.5)/
 ├── MacLaunch.command              # Mac launcher (clears quarantine, starts facts-macos)
 ├── LinuxLaunch.sh                 # Linux launcher (starts facts-linux)
 ├── facts-rs/                      # Source of the facts launcher (Rust)
-├── data/                          # Your .txt / .md documents for RAG (created at first launch)
+├── data/                          # Your .txt / .md / .pdf documents for RAG (created at first launch)
 ├── Launch facts (Linux)           # Linux launcher (double-click ELF)
 ├── ose-logo.txt                   # Boot logo — copy into .system/
 ├── A GUIDE/
@@ -149,7 +152,7 @@ Full per-platform guides live in `A GUIDE/`. Quick hits:
 
 | Problem | Fix |
 |---------|-----|
-| First launch sits at "Testing ..." for a minute | Normal. One-time GPU-vs-CPU benchmark per model; the result is cached and future launches are instant. |
+| First launch sits at "Testing <model>..." for a minute | Normal. One-time GPU-vs-CPU benchmark per model; the result is cached and future launches are instant. |
 | Want to re-test the GPU after a driver update | Delete `.system/.model-choice-*.txt`, then relaunch. |
 | "Every model is too big / too slow for this PC" | Add a smaller model to `.system/`, e.g. a Q4_K_M of a 1-4B model. |
 | Terminal opens and closes instantly (Windows) | Antivirus quarantined `facts-windows.exe` or `llama-server.exe`. Windows Security → Protection History → restore + allow. |
@@ -158,7 +161,12 @@ Full per-platform guides live in `A GUIDE/`. Quick hits:
 | "Permission denied" (Mac/Linux) | `chmod -R +x` the drive's `.system` folder (see the platform guide). |
 | Intel Mac | Fully supported: the launcher auto-detects and runs the CPU engine (slower than Apple Silicon, works fine). |
 | Slow performance | Close other apps. The AI wants 4GB+ free RAM. |
-| AI crashes mid-conversation | Context window full. Close and relaunch. |
+| AI crashes mid-conversation | Context window full. Type `/clear`, or close and relaunch. |
+| `RAG: off (...)` at launch | The reason is in brackets: no files in `data/`, under 8GB RAM, no embedding model in `.system/embed/`, or you didn't type `yes`. Plain chat still works. Full list in the platform guide. |
+| `[WARNING] Skipped data/x.pdf: no text in this PDF` | It's a scan (images, no text). Save it as a text PDF or `.txt` and put that in `data/`. |
+| A new file in `data/` isn't used | Type `/reindex` (or relaunch). |
+| "No matching documents in data/" | Nothing was close enough to the question. Use words from the document; `/sources` shows what the last answer used. |
+| Want the saved index gone | `facts --forget` (e.g. `.system\facts-windows.exe --forget`), or run with `--ram-index` to never save one. |
 
 ## Tech Stack
 

@@ -142,7 +142,9 @@ fn main() {
     // Context sized to RAM; tiers are nominal-minus-1 because a 16 GB iGPU box reports ~15 GB.
     let ctx = if ram_gb >= 30.0 { 32768 } else if ram_gb >= 15.0 { 16384 } else { 8192 };
 
-    let rag_plan = rag::plan(&root, &system_dir, ram_gb);
+    // --ram-index: build the index in memory and save nothing (no consent needed).
+    let ram_index = std::env::args().any(|a| a == "--ram-index");
+    let rag_plan = rag::plan(&root, &system_dir, ram_gb, ram_index);
 
     println!("  Choosing the best model for this PC...");
     println!("  [First launch on a new PC benchmarks each model, ~30-90 sec each. It is not frozen.]");
@@ -175,7 +177,7 @@ fn main() {
     let reasoning: [&str; 2] = if plat == Platform::MacIntel { ["--reasoning", "off"] } else { ["--reasoning-budget", "0"] };
     let mut server = chat::start_server(&engine, &pick.path, ctx, pick.device.ngl(), &reasoning)
         .unwrap_or_else(|e| fail(&format!("Could not start the AI engine: {e}")));
-    let rag = start_rag(&root, &system_dir, &engine, rag_plan);
+    let mut rag = start_rag(&root, &system_dir, &engine, rag_plan, !ram_index);
     if let Err(e) = chat::wait_ready(&mut server) {
         let _ = server.child.kill();
         if let Some(mut r) = rag {
@@ -187,10 +189,11 @@ fn main() {
         println!("  {}", r.status());
     }
     println!("----------------------------------------------------------------");
-    println!("  AI READY. Type below to chat. /clear starts over, /exit quits.");
+    println!("  AI READY. Type below to chat.");
+    println!("  {}", chat::COMMANDS);
     println!("----------------------------------------------------------------\n");
 
-    chat::chat_loop(&server, rag.as_ref());
+    chat::chat_loop(&server, rag.as_mut());
 
     let _ = server.child.kill();
     let _ = server.child.wait();
@@ -209,7 +212,7 @@ fn main() {
 
 /// Starts the embedding server and brings the index up to date. Any failure turns RAG off for this
 /// launch (plain chat still runs) with the reason shown.
-fn start_rag(root: &Path, system_dir: &Path, engine: &Path, plan: rag::Plan) -> Option<rag::Rag> {
+fn start_rag(root: &Path, system_dir: &Path, engine: &Path, plan: rag::Plan, persist: bool) -> Option<rag::Rag> {
     let off = |why: &str| println!("  RAG: off ({why})");
     let (model, files) = match plan {
         rag::Plan::Off(why) => {
@@ -234,10 +237,9 @@ fn start_rag(root: &Path, system_dir: &Path, engine: &Path, plan: rag::Plan) -> 
         off(&e);
         return None;
     }
-    match rag::update(system_dir, root, &model, files, &server) {
-        Ok(index) => Some(rag::Rag { server, model, index }),
+    match rag::Rag::open(root, system_dir, model, files, server, persist) {
+        Ok(r) => Some(r),
         Err(e) => {
-            let _ = server.child.kill();
             off(&format!("indexing failed: {e}"));
             None
         }

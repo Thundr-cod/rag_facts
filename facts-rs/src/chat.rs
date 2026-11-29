@@ -108,14 +108,11 @@ fn ask(server: &Server, messages: &[Value]) -> Result<String, String> {
 }
 
 /// This turn's user message: with RAG, the question plus the best-matching excerpts.
-/// Returns the message and the excerpt files, by tag number.
-fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<String>) {
+/// Returns the message and the hits (chunk, score), by tag number.
+fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<(usize, f32)>) {
     let Some(rag) = rag else { return (question.to_string(), vec![]) };
     match rag.search(question) {
-        Ok(hits) if !hits.is_empty() => {
-            let files = hits.iter().map(|&(c, _)| rag.file_of(c).to_string()).collect();
-            (rag.prompt(question, &hits), files)
-        }
+        Ok(hits) if !hits.is_empty() => (rag.prompt(question, &hits), hits),
         Ok(_) => {
             println!("  (No matching documents in data/. Answering from general knowledge.)\n");
             (question.to_string(), vec![])
@@ -127,29 +124,111 @@ fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<String>) {
     }
 }
 
-pub fn chat_loop(server: &Server, rag: Option<&Rag>) {
+pub const COMMANDS: &str = "/clear starts over, /exit quits, /sources /reindex /rag on|off for documents.";
+
+#[derive(Debug, PartialEq)]
+pub enum Cmd<'a> {
+    Skip,
+    Exit,
+    Clear,
+    Sources,
+    Reindex,
+    Rag(Option<bool>), // /rag alone shows whether it's on
+    Unknown(&'a str),
+    Ask(&'a str),
+}
+
+pub fn parse(input: &str) -> Cmd<'_> {
+    let input = input.trim();
+    if !input.starts_with('/') {
+        return if input.is_empty() { Cmd::Skip } else { Cmd::Ask(input) };
+    }
+    let words: Vec<String> = input.split_whitespace().map(str::to_lowercase).collect();
+    match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["/exit"] | ["/quit"] => Cmd::Exit,
+        ["/clear"] => Cmd::Clear,
+        ["/sources"] => Cmd::Sources,
+        ["/reindex"] => Cmd::Reindex,
+        ["/rag"] => Cmd::Rag(None),
+        ["/rag", "on"] => Cmd::Rag(Some(true)),
+        ["/rag", "off"] => Cmd::Rag(Some(false)),
+        _ => Cmd::Unknown(input),
+    }
+}
+
+/// The first `max` characters of a chunk on one line, for /sources.
+pub fn preview(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(max) {
+        Some((i, _)) => format!("{}...", &flat[..i]),
+        None => flat,
+    }
+}
+
+pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>) {
     let mut messages = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
     let stdin = io::stdin();
+    let mut rag_on = true;
+    let mut last: Vec<(usize, f32)> = vec![]; // excerpts behind the last answer, for /sources
     loop {
         print!("> ");
         let _ = io::stdout().flush();
-        let mut input = String::new();
-        if stdin.lock().read_line(&mut input).unwrap_or(0) == 0 {
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
             break; // EOF (Ctrl+Z / Ctrl+D)
         }
-        let input = input.trim();
-        match input {
-            "" => continue,
-            "/exit" | "/quit" => break,
-            "/clear" => {
+        let input = match parse(&line) {
+            Cmd::Skip => continue,
+            Cmd::Exit => break,
+            Cmd::Clear => {
                 messages.truncate(1);
+                last.clear();
                 println!("  Conversation cleared.\n");
                 continue;
             }
-            _ => {}
-        }
+            Cmd::Unknown(c) => {
+                println!("  Unknown command {c}. Commands: {COMMANDS}\n");
+                continue;
+            }
+            Cmd::Sources | Cmd::Reindex | Cmd::Rag(_) if rag.is_none() => {
+                println!("  Documents (RAG) aren't running this launch; see the RAG line above for why.\n");
+                continue;
+            }
+            Cmd::Sources => {
+                let r = rag.as_deref().expect("checked above");
+                if last.is_empty() {
+                    println!("  The last answer used no excerpts from your documents.\n");
+                }
+                for (n, &(c, score)) in last.iter().enumerate() {
+                    println!("  [{}] {}  (score {score:.2})", n + 1, r.label(c));
+                    println!("      {}", preview(&r.index.chunks[c].text, 150));
+                }
+                if !last.is_empty() {
+                    println!();
+                }
+                continue;
+            }
+            Cmd::Reindex => {
+                let r = rag.as_deref_mut().expect("checked above");
+                match r.reindex() {
+                    Ok(true) => println!("  {}\n", r.status()),
+                    Ok(false) => println!("  No changes in data/. {}\n", r.status()),
+                    Err(e) => println!("  [WARNING] Re-indexing failed ({e}); still using the previous index.\n"),
+                }
+                last.clear(); // chunk numbers may have moved
+                continue;
+            }
+            Cmd::Rag(set) => {
+                rag_on = set.unwrap_or(rag_on);
+                println!("  Document search is {} for this session.\n", if rag_on { "on" } else { "off" });
+                continue;
+            }
+            Cmd::Ask(q) => q,
+        };
         // Excerpts go in this turn only; history keeps the plain question so context doesn't fill up.
-        let (content, files) = with_documents(rag, input);
+        let (content, hits) = with_documents(rag.as_deref().filter(|_| rag_on), input);
+        let files: Vec<String> = hits.iter().map(|&(c, _)| rag.as_deref().map_or(String::new(), |r| r.label(c))).collect();
+        last = hits;
         let mut turn = messages.clone();
         turn.push(json!({ "role": "user", "content": content }));
         match ask(server, &turn) {
@@ -189,6 +268,28 @@ mod tests {
         assert_eq!(sse_content(line).as_deref(), Some("Paris"));
         assert_eq!(sse_content(r#"data: {"choices":[{"delta":{}}]}"#), None);
         assert_eq!(sse_content(": keep-alive"), None);
+    }
+
+    #[test]
+    fn parses_commands() {
+        assert_eq!(parse("  \n"), Cmd::Skip);
+        assert_eq!(parse("What is RAG?\n"), Cmd::Ask("What is RAG?"));
+        assert_eq!(parse("/EXIT"), Cmd::Exit);
+        assert_eq!(parse("/quit"), Cmd::Exit);
+        assert_eq!(parse("/clear"), Cmd::Clear);
+        assert_eq!(parse("/sources"), Cmd::Sources);
+        assert_eq!(parse("/reindex "), Cmd::Reindex);
+        assert_eq!(parse("/rag"), Cmd::Rag(None));
+        assert_eq!(parse("/rag  On"), Cmd::Rag(Some(true)));
+        assert_eq!(parse("/rag off"), Cmd::Rag(Some(false)));
+        assert_eq!(parse("/rag maybe"), Cmd::Unknown("/rag maybe"));
+        assert_eq!(parse("/help"), Cmd::Unknown("/help"));
+    }
+
+    #[test]
+    fn previews_are_one_short_line() {
+        assert_eq!(preview("a\n\nb   c", 10), "a b c");
+        assert_eq!(preview("héllo wörld", 5), "héllo...");
     }
 
     #[test]
