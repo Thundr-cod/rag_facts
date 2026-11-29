@@ -11,8 +11,11 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use zeroize::Zeroizing;
+
 use crate::chat::{self, Server};
 use crate::model_header;
+use crate::vault::{self, Plain, Unlock, Vault};
 
 const FORMAT_VERSION: u32 = 2; // 2: page per chunk, skipped files
 const CHUNKER_VERSION: u32 = 1;
@@ -112,9 +115,10 @@ impl Index {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // made once per launch
 pub enum Plan {
     Off(String),
-    On { model: EmbedModel, files: Vec<FileEntry> },
+    On { model: EmbedModel, files: Vec<FileEntry>, vault: Option<Vault> },
 }
 
 pub fn data_dir(root: &Path) -> PathBuf {
@@ -125,6 +129,9 @@ fn rag_dir(system_dir: &Path) -> PathBuf {
 }
 fn index_path(system_dir: &Path) -> PathBuf {
     rag_dir(system_dir).join("index.bin")
+}
+fn index_age_path(system_dir: &Path) -> PathBuf {
+    rag_dir(system_dir).join("index.bin.age") // the index when encryption is on
 }
 
 /// `facts --forget`: deletes the saved index.
@@ -139,7 +146,12 @@ pub fn forget(system_dir: &Path) -> io::Result<bool> {
 
 /// Every .txt / .md / .pdf under data/ (recursive, hidden files skipped), sorted by path.
 pub fn scan(data: &Path) -> Vec<FileEntry> {
-    fn walk(dir: &Path, rel: &str, out: &mut Vec<FileEntry>) {
+    scan_ext(data, &[".txt", ".md", ".pdf"])
+}
+
+/// Files under `dir` ending in one of `exts` (lowercase), recursive, hidden ones skipped.
+pub fn scan_ext(dir: &Path, exts: &[&str]) -> Vec<FileEntry> {
+    fn walk(dir: &Path, rel: &str, exts: &[&str], out: &mut Vec<FileEntry>) {
         let Ok(entries) = fs::read_dir(dir) else { return };
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -150,15 +162,15 @@ pub fn scan(data: &Path) -> Vec<FileEntry> {
             let Ok(meta) = e.metadata() else { continue };
             let lower = name.to_lowercase();
             if meta.is_dir() {
-                walk(&e.path(), &rel, out);
-            } else if [".txt", ".md", ".pdf"].iter().any(|e| lower.ends_with(e)) {
+                walk(&e.path(), &rel, exts, out);
+            } else if exts.iter().any(|e| lower.ends_with(e)) {
                 let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
                 out.push(FileEntry { path: rel, size: meta.len(), mtime });
             }
         }
     }
     let mut out = vec![];
-    walk(data, "", &mut out);
+    walk(dir, "", exts, &mut out);
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
@@ -206,25 +218,57 @@ pub fn find_model(system_dir: &Path) -> Result<EmbedModel, String> {
     Ok(pick)
 }
 
-fn ask_consent() -> bool {
-    println!();
-    println!("  facts. will save searchable copies of the files in data/ on this drive.");
-    println!("  They stay on this drive and never leave this computer. 'facts --forget' deletes them.");
-    print!("  Type yes to continue (anything else: plain chat, nothing saved): ");
+fn ask(question: &str) -> String {
+    print!("{question}");
     let _ = io::stdout().flush();
     let mut answer = String::new();
     let _ = io::stdin().lock().read_line(&mut answer);
     println!();
-    answer.trim().eq_ignore_ascii_case("yes")
+    answer.trim().to_string()
 }
 
-/// Decides whether RAG runs this launch. Asks for consent before the first saved index; with
-/// `ram_only` (--ram-index) nothing is saved, so there's nothing to consent to.
+fn ask_consent() -> bool {
+    println!();
+    println!("  facts. will save searchable copies of the files in data/ on this drive.");
+    println!("  They stay on this drive and never leave this computer. 'facts --forget' deletes them.");
+    ask("  Type yes to continue (anything else: plain chat, nothing saved): ").eq_ignore_ascii_case("yes")
+}
+
+/// Sets up encryption: states the limits, asks for a passphrase twice, creates the vault.
+pub fn setup_vault(system_dir: &Path) -> Result<Option<Vault>, String> {
+    println!("\n  Encryption keeps your documents and the index locked with a passphrase on this drive.");
+    println!("{}\n", vault::LIMITS);
+    let Some(pass) = vault::ask_new_passphrase() else { return Ok(None) };
+    println!("  Setting up encryption...");
+    Vault::create(system_dir, pass).map(Some).map_err(|e| format!("could not create .system/vault ({e})"))
+}
+
+/// Unlocks the vault and moves new plaintext from data/ into it. Err is why RAG is off.
+fn open_vault(root: &Path, system_dir: &Path, vault: Option<Vault>) -> Result<Vault, String> {
+    let mut v = match vault {
+        Some(v) => v,
+        None => vault::ask_unlock(system_dir, "plain chat only").map_err(|e| match e {
+            Unlock::Skipped => "no passphrase".to_string(),
+            Unlock::Wrong => format!("wrong passphrase {} times", vault::TRIES),
+            Unlock::Failed(why) => format!("could not open the vault: {why}"),
+        })?,
+    };
+    for w in v.absorb(&data_dir(root)) {
+        println!("  [WARNING] {w}");
+    }
+    Ok(v)
+}
+
+/// Decides whether RAG runs this launch. Asks for consent before the first saved index (and then
+/// whether to encrypt); with `ram_only` (--ram-index) nothing is saved, so there's nothing to
+/// consent to. With encryption on, asks for the passphrase.
+// shortcut: with encryption on, new files in data/ are only vaulted on launches where RAG runs
+// (not when RAM or the embedding model is missing).
 pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan {
     let data = data_dir(root);
     let _ = fs::create_dir_all(&data); // so users can see where documents go
-    let files = scan(&data);
-    if files.is_empty() {
+    let encrypted = vault::is_on(system_dir);
+    if scan(&data).is_empty() && (!encrypted || vault::scan(system_dir).is_empty()) {
         if !ram_only {
             // Every document was removed: drop the saved copies too.
             let _ = forget(system_dir);
@@ -238,10 +282,83 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
         Ok(m) => m,
         Err(e) => return Plan::Off(e),
     };
-    if !ram_only && !index_path(system_dir).exists() && !ask_consent() {
-        return Plan::Off("not allowed this launch; you'll be asked again next time".into());
+    let mut new_vault = None;
+    if !encrypted && !ram_only && !index_path(system_dir).exists() {
+        if !ask_consent() {
+            return Plan::Off("not allowed this launch; you'll be asked again next time".into());
+        }
+        if ask("  Protect your documents with a passphrase? [y/N]: ").eq_ignore_ascii_case("y") {
+            match setup_vault(system_dir) {
+                Ok(Some(v)) => new_vault = Some(v),
+                Ok(None) => println!("  Encryption not turned on. 'facts --encrypt' turns it on later.\n"),
+                Err(e) => println!("  [WARNING] Encryption not turned on: {e}\n"),
+            }
+        }
     }
-    Plan::On { model, files }
+    if !encrypted && new_vault.is_none() {
+        return Plan::On { model, files: scan(&data), vault: None };
+    }
+    match open_vault(root, system_dir, new_vault) {
+        Ok(v) => Plan::On { model, files: v.scan(), vault: Some(v) },
+        Err(why) => Plan::Off(why),
+    }
+}
+
+/// Points index entries at the same documents after they moved (data/ <-> vault): an entry that
+/// matched `before` exactly is replaced by the entry with the same path in `after`, so unchanged
+/// documents aren't embedded again.
+fn remap(index: &mut Index, before: &[FileEntry], after: &[FileEntry]) {
+    for e in &mut index.files {
+        if before.contains(e) {
+            if let Some(a) = after.iter().find(|a| a.path == e.path) {
+                *e = a.clone();
+            }
+        }
+    }
+}
+
+/// `facts --encrypt`: turns encryption on, moves data/ into the vault and encrypts the index.
+pub fn encrypt_cmd(root: &Path, system_dir: &Path) -> Result<String, String> {
+    if vault::is_on(system_dir) {
+        return Ok("Encryption is already on.".into());
+    }
+    let Some(mut v) = setup_vault(system_dir)? else { return Ok("Encryption not turned on.".into()) };
+    let data = data_dir(root);
+    let before = scan(&data);
+    for w in v.absorb(&data) {
+        println!("  [WARNING] {w}");
+    }
+    if let Some(mut index) = load(system_dir, None) {
+        remap(&mut index, &before, &v.scan());
+        save(system_dir, &index, Some(&v)).map_err(|e| format!("could not encrypt the index ({e})"))?;
+    }
+    v.clear_cache();
+    Ok("Encryption is on. Your documents are in .system/vault; each launch asks for the passphrase.".into())
+}
+
+/// `facts --decrypt`: puts plaintext copies back in data/, keeps the index (unencrypted) and
+/// removes the vault.
+pub fn decrypt_cmd(root: &Path, system_dir: &Path) -> Result<String, String> {
+    if !vault::is_on(system_dir) {
+        return Ok("Encryption is not on.".into());
+    }
+    let mut v = vault::ask_unlock(system_dir, "cancel").map_err(|e| match e {
+        Unlock::Skipped => "Nothing changed (no passphrase).".to_string(),
+        Unlock::Wrong => "Wrong passphrase. Nothing changed.".to_string(),
+        Unlock::Failed(why) => format!("Could not open the vault: {why}"),
+    })?;
+    let before = v.scan();
+    let data = data_dir(root);
+    let written = v.export(&data).map_err(|e| format!("Could not decrypt everything ({e}). The vault was kept."))?;
+    let index = load(system_dir, Some(&v));
+    if let Some(mut index) = index {
+        let after: Vec<FileEntry> = scan(&data).into_iter().filter(|f| written.contains(&f.path)).collect();
+        remap(&mut index, &before, &after);
+        save(system_dir, &index, None).map_err(|e| format!("could not save the index ({e})"))?;
+    }
+    let _ = fs::remove_file(index_age_path(system_dir));
+    v.remove().map_err(|e| format!("Documents are back in data/, but .system/vault could not be removed ({e})."))?;
+    Ok(format!("Encryption is off. {} document(s) are back in data/.", written.len()))
 }
 
 /// Byte positions where a chunk may start or end: paragraph and heading starts, plus word breaks
@@ -406,16 +523,34 @@ fn count_tokens(server: &Server, text: &str) -> Result<usize, String> {
     v["tokens"].as_array().map(Vec::len).ok_or_else(|| "tokenizer gave no tokens".into())
 }
 
-fn load(system_dir: &Path) -> Option<Index> {
-    bincode::deserialize(&fs::read(index_path(system_dir)).ok()?).ok()
+/// The saved index; with a vault, the encrypted one, decrypted in memory.
+fn load(system_dir: &Path, vault: Option<&Vault>) -> Option<Index> {
+    match vault {
+        None => bincode::deserialize(&fs::read(index_path(system_dir)).ok()?).ok(),
+        Some(v) => bincode::deserialize(&v.decrypt_io(&fs::read(index_age_path(system_dir)).ok()?).ok()?).ok(),
+    }
 }
 
-fn save(system_dir: &Path, index: &Index) -> io::Result<()> {
+/// Saves the index through a temp file and a rename (replaces the old one in one step). With a
+/// vault only ciphertext is written, and a leftover unencrypted index is deleted.
+fn save(system_dir: &Path, index: &Index, vault: Option<&Vault>) -> io::Result<()> {
     let dir = rag_dir(system_dir);
     fs::create_dir_all(&dir)?;
-    let tmp = dir.join("index.bin.tmp");
-    fs::write(&tmp, bincode::serialize(index).map_err(io::Error::other)?)?;
-    fs::rename(tmp, index_path(system_dir)) // replaces the old index in one step
+    let bytes = Zeroizing::new(bincode::serialize(index).map_err(io::Error::other)?);
+    let (path, bytes) = match vault {
+        None => (index_path(system_dir), bytes),
+        Some(v) => (index_age_path(system_dir), Zeroizing::new(v.encrypt(&bytes)?)),
+    };
+    let tmp = path.with_extension(if vault.is_some() { "age.tmp" } else { "bin.tmp" });
+    fs::write(&tmp, &*bytes)?;
+    fs::rename(tmp, path)?;
+    if vault.is_some() {
+        match fs::remove_file(index_path(system_dir)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub struct Rag {
@@ -425,13 +560,13 @@ pub struct Rag {
     root: PathBuf,
     system_dir: PathBuf,
     persist: bool, // false with --ram-index: the index lives in memory only
+    vault: Option<Vault>, // Some when encryption is on: documents are read from .system/vault
 }
 
 /// A file's text as (page, text): one entry with page 0 for .txt / .md, one per page for PDFs.
 /// Err is the reason the file is skipped.
-fn read_text(path: &Path) -> Result<Vec<(u32, String)>, String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+fn read_text(name: &str, bytes: Plain) -> Result<Vec<(u32, String)>, String> {
+    if !name.to_lowercase().ends_with(".pdf") {
         // shortcut: non-UTF-8 text (e.g. Windows-1252) is read lossily, not skipped.
         return Ok(vec![(0, String::from_utf8_lossy(&bytes).into_owned())]);
     }
@@ -444,7 +579,7 @@ fn read_text(path: &Path) -> Result<Vec<(u32, String)>, String> {
 
 /// PDF text per page. Runs on its own thread with a large stack so a broken or hostile PDF that
 /// makes the parser panic or recurse deeply skips that file instead of ending the launch.
-pub fn pdf_pages(bytes: Vec<u8>) -> Result<Vec<String>, String> {
+pub fn pdf_pages(bytes: Plain) -> Result<Vec<String>, String> {
     let quiet = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {})); // the reason is shown as a skip warning instead
     let result = std::thread::Builder::new()
@@ -458,7 +593,13 @@ pub fn pdf_pages(bytes: Vec<u8>) -> Result<Vec<String>, String> {
 
 /// Brings `old` up to date with data/ (only new and changed files are embedded).
 /// Returns None when nothing changed.
-fn update(root: &Path, model: &EmbedModel, files: Vec<FileEntry>, server: &Server, old: &Index) -> Result<Option<Index>, String> {
+fn update(
+    model: &EmbedModel,
+    files: Vec<FileEntry>,
+    server: &Server,
+    old: &Index,
+    read: &mut dyn FnMut(&str) -> io::Result<Plain>,
+) -> Result<Option<Index>, String> {
     let (keep, fresh) = diff(&old.files, &files);
     if fresh.is_empty() && keep.len() == old.files.len() {
         return Ok(None);
@@ -482,7 +623,7 @@ fn update(root: &Path, model: &EmbedModel, files: Vec<FileEntry>, server: &Serve
     let limit = model.ctx.saturating_sub(4); // room for the model's start/end tokens
     for &i in &fresh {
         let f = &files[i];
-        let pages = match read_text(&data_dir(root).join(&f.path)) {
+        let pages = match read(&f.path).map_err(|e| e.to_string()).and_then(|b| read_text(&f.path, b)) {
             Ok(p) => p,
             Err(why) => {
                 index.skipped.push((i as u32, why)); // listed at launch, retried when the file changes
@@ -501,7 +642,7 @@ fn update(root: &Path, model: &EmbedModel, files: Vec<FileEntry>, server: &Serve
 
     let total = pending.len();
     for (n, batch) in pending.chunks(BATCH).enumerate() {
-        print!("\r  Indexing data/: {}/{total} new chunks", (n * BATCH + batch.len()).min(total));
+        print!("\r  Indexing documents: {}/{total} new chunks", (n * BATCH + batch.len()).min(total));
         let _ = io::stdout().flush();
         let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
         for (c, row) in batch.iter().zip(embed(server, &texts)?) {
@@ -522,9 +663,21 @@ fn update(root: &Path, model: &EmbedModel, files: Vec<FileEntry>, server: &Serve
 impl Rag {
     /// Loads the saved index (unless `persist` is false: --ram-index), brings it up to date with
     /// data/ and saves it if anything changed. On failure the embedding server is stopped.
-    pub fn open(root: &Path, system_dir: &Path, model: EmbedModel, files: Vec<FileEntry>, server: Server, persist: bool) -> Result<Rag, String> {
-        let index = persist.then(|| load(system_dir)).flatten().filter(|i| i.matches(&model)).unwrap_or_else(|| Index::new(&model));
-        let mut rag = Rag { server, model, index, root: root.into(), system_dir: system_dir.into(), persist };
+    pub fn open(
+        root: &Path,
+        system_dir: &Path,
+        model: EmbedModel,
+        files: Vec<FileEntry>,
+        vault: Option<Vault>,
+        server: Server,
+        persist: bool,
+    ) -> Result<Rag, String> {
+        let index = persist
+            .then(|| load(system_dir, vault.as_ref()))
+            .flatten()
+            .filter(|i| i.matches(&model))
+            .unwrap_or_else(|| Index::new(&model));
+        let mut rag = Rag { server, model, index, root: root.into(), system_dir: system_dir.into(), persist, vault };
         match rag.refresh(files) {
             Ok(_) => Ok(rag),
             Err(e) => {
@@ -537,11 +690,25 @@ impl Rag {
     /// `/reindex` (and launch): embeds new and changed files from `files`. Returns whether anything
     /// changed. On failure the previous index stays in use.
     fn refresh(&mut self, files: Vec<FileEntry>) -> Result<bool, String> {
-        let Some(index) = update(&self.root, &self.model, files, &self.server, &self.index)? else { return Ok(false) };
+        let data = data_dir(&self.root);
+        let vault = &mut self.vault;
+        let mut read = |rel: &str| match vault {
+            Some(v) => v.read(rel),
+            None => fs::read(data.join(rel)).map(Zeroizing::new),
+        };
+        let updated = update(&self.model, files, &self.server, &self.index, &mut read);
+        if let Some(v) = &mut self.vault {
+            v.clear_cache();
+        }
+        let Some(index) = updated? else { return Ok(false) };
         self.index = index;
         if self.persist {
             // An emptied data/ deletes the saved copy, same rule as at launch.
-            let saved = if self.index.files.is_empty() { forget(&self.system_dir).map(drop) } else { save(&self.system_dir, &self.index) };
+            let saved = if self.index.files.is_empty() {
+                forget(&self.system_dir).map(drop)
+            } else {
+                save(&self.system_dir, &self.index, self.vault.as_ref())
+            };
             if let Err(e) = saved {
                 println!("  [WARNING] Could not save the RAG index ({e}); it will be rebuilt next launch.");
             }
@@ -550,16 +717,32 @@ impl Rag {
     }
 
     /// `/reindex`: rescans data/ without restarting.
+    /// With encryption on, new files in data/ are vaulted first.
     pub fn reindex(&mut self) -> Result<bool, String> {
-        self.refresh(scan(&data_dir(&self.root)))
+        let data = data_dir(&self.root);
+        let files = match &mut self.vault {
+            Some(v) => {
+                for w in v.absorb(&data) {
+                    println!("  [WARNING] {w}");
+                }
+                v.scan()
+            }
+            None => scan(&data),
+        };
+        self.refresh(files)
     }
 
     pub fn status(&self) -> String {
         let files = self.index.chunks.iter().map(|c| c.file).collect::<std::collections::HashSet<_>>().len();
-        let place = if self.persist { "stored on this drive" } else { "in memory only, not saved" };
+        let place = match (self.persist, self.vault.is_some()) {
+            (true, true) => "stored encrypted on this drive",
+            (true, false) => "stored on this drive",
+            (false, _) => "in memory only, not saved",
+        };
         let mut s = format!("RAG index: {} chunks from {files} files ({place})", self.index.chunks.len());
+        let (dir, place) = if self.vault.is_some() { ("", " in the vault") } else { ("data/", "") };
         for (f, why) in &self.index.skipped {
-            s.push_str(&format!("\n  [WARNING] Skipped data/{}: {why}", self.index.files[*f as usize].path));
+            s.push_str(&format!("\n  [WARNING] Skipped {dir}{}{place}: {why}", self.index.files[*f as usize].path));
         }
         s
     }
@@ -730,19 +913,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let pdf = dir.join("Report.PDF");
         fs::write(&pdf, make_pdf(&["Zephyr starts in March.", "", "The budget is 42 krone."])).unwrap();
-        let pages = read_text(&pdf).unwrap();
+        let pages = read_text(&pdf.to_string_lossy(), Zeroizing::new(fs::read(&pdf).unwrap())).unwrap();
         assert_eq!(pages.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1, 3], "empty page 2 dropped");
         assert!(pages[0].1.contains("Zephyr starts in March"), "{:?}", pages[0].1);
         assert!(pages[1].1.contains("42 krone"));
 
         fs::write(&pdf, make_pdf(&["", ""])).unwrap();
-        assert!(read_text(&pdf).unwrap_err().contains("no text"));
+        assert!(read_text(&pdf.to_string_lossy(), Zeroizing::new(fs::read(&pdf).unwrap())).unwrap_err().contains("no text"));
         fs::write(&pdf, b"%PDF-1.4 this is not really a pdf").unwrap();
-        assert!(read_text(&pdf).unwrap_err().contains("could not read"));
+        assert!(read_text(&pdf.to_string_lossy(), Zeroizing::new(fs::read(&pdf).unwrap())).unwrap_err().contains("could not read"));
 
         let txt = dir.join("a.txt");
         fs::write(&txt, "plain").unwrap();
-        assert_eq!(read_text(&txt).unwrap(), vec![(0, "plain".to_string())]);
+        assert_eq!(read_text(&txt.to_string_lossy(), Zeroizing::new(fs::read(&txt).unwrap())).unwrap(), vec![(0, "plain".to_string())]);
         let found: Vec<String> = scan(&dir).into_iter().map(|f| f.path).collect();
         assert_eq!(found, vec!["Report.PDF", "a.txt"]);
         let _ = fs::remove_dir_all(dir);
@@ -759,5 +942,85 @@ mod tests {
         let m = find_model(&dir).unwrap();
         assert_eq!((m.ctx, m.dim), (512, 384));
         let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn encrypted_index_round_trips() {
+        let sys = crate::vault::tests::test_dir("index");
+        let v = crate::vault::tests::quick(&sys, "pw");
+        let m = EmbedModel { path: "x".into(), name: "bge.gguf".into(), bytes: 9, ctx: 512, dim: 2 };
+        let mut i = Index::new(&m);
+        i.vectors = vec![0.5, 0.5];
+        i.chunks.push(Chunk { file: 0, page: 0, offset: 0, text: "zebra-secret-77".into() });
+        fs::create_dir_all(rag_dir(&sys)).unwrap();
+        fs::write(index_path(&sys), b"old plain index").unwrap();
+        save(&sys, &i, Some(&v)).unwrap();
+        assert!(!index_path(&sys).exists(), "the unencrypted index is removed");
+        let raw = fs::read(index_age_path(&sys)).unwrap();
+        assert!(raw.starts_with(b"age-encryption.org/v1"));
+        assert!(!raw.windows(15).any(|w| w == b"zebra-secret-77"));
+        let back = load(&sys, Some(&v)).unwrap();
+        assert!(back.matches(&m) && back.chunks[0].text == "zebra-secret-77");
+        assert!(load(&sys, None).is_none());
+        let _ = fs::remove_dir_all(sys);
+    }
+
+    #[test]
+    fn remap_follows_moved_documents() {
+        let f = |p: &str, size, mtime| FileEntry { path: p.into(), size, mtime };
+        let m = EmbedModel { path: "x".into(), name: "bge.gguf".into(), bytes: 9, ctx: 512, dim: 2 };
+        let mut i = Index::new(&m);
+        i.files = vec![f("a.md", 10, 1), f("b.md", 20, 2)];
+        // b.md changed after it was indexed, so it must not be marked as up to date.
+        remap(&mut i, &[f("a.md", 10, 1), f("b.md", 21, 3)], &[f("a.md", 99, 9), f("b.md", 98, 9)]);
+        assert_eq!(i.files, vec![f("a.md", 99, 9), f("b.md", 20, 2)]);
+    }
+
+    /// Every file under `dir` modified since `since` (bounded size), for leak checks.
+    fn recent_files(dir: &Path, since: std::time::SystemTime, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_dir() {
+                recent_files(&e.path(), since, out);
+            } else if meta.len() < 50 << 20 && meta.modified().is_ok_and(|t| t >= since) {
+                out.push(e.path());
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_decrypted_lands_on_disk() {
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        let root = crate::vault::tests::test_dir("leak");
+        let (sys, data) = (root.join(".system"), root.join("data"));
+        fs::create_dir_all(&data).unwrap();
+        let marker = &format!("quokka-{}-marker", std::process::id()); // built at run time: the test binary itself must not match
+        fs::write(data.join("note.md"), format!("The code is {marker}.")).unwrap();
+        fs::write(data.join("r.pdf"), make_pdf(&[marker])).unwrap();
+        let mut v = crate::vault::tests::quick(&sys, "pw");
+        assert!(v.absorb(&data).is_empty());
+        v.clear_cache();
+        // Read and parse both documents from the vault, then save and reload the index.
+        let mut index = Index::new(&EmbedModel { path: "x".into(), name: "m".into(), bytes: 1, ctx: 512, dim: 1 });
+        for f in v.scan() {
+            for (page, text) in read_text(&f.path, v.read(&f.path).unwrap()).unwrap() {
+                assert!(text.contains(marker));
+                index.chunks.push(Chunk { file: 0, page, offset: 0, text });
+            }
+        }
+        index.files = v.scan();
+        save(&sys, &index, Some(&v)).unwrap();
+        assert_eq!(load(&sys, Some(&v)).unwrap().chunks.len(), 2);
+
+        let mut files = vec![];
+        recent_files(&root, start, &mut files);
+        recent_files(&std::env::temp_dir(), start, &mut files);
+        files.sort();
+        files.dedup();
+        for p in files {
+            // Other tests running in parallel write their own files; only our marker matters.
+            let Ok(bytes) = fs::read(&p) else { continue };
+            assert!(!bytes.windows(marker.len()).any(|w| w == marker.as_bytes()), "plaintext in {}", p.display());
+        }
+        let _ = fs::remove_dir_all(root);
     }
 }

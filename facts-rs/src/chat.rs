@@ -114,7 +114,7 @@ fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<(usize, f32
     match rag.search(question) {
         Ok(hits) if !hits.is_empty() => (rag.prompt(question, &hits), hits),
         Ok(_) => {
-            println!("  (No matching documents in data/. Answering from general knowledge.)\n");
+            println!("  (No matching documents. Answering from general knowledge.)\n");
             (question.to_string(), vec![])
         }
         Err(e) => {
@@ -212,7 +212,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>) {
                 let r = rag.as_deref_mut().expect("checked above");
                 match r.reindex() {
                     Ok(true) => println!("  {}\n", r.status()),
-                    Ok(false) => println!("  No changes in data/. {}\n", r.status()),
+                    Ok(false) => println!("  No document changes. {}\n", r.status()),
                     Err(e) => println!("  [WARNING] Re-indexing failed ({e}); still using the previous index.\n"),
                 }
                 last.clear(); // chunk numbers may have moved

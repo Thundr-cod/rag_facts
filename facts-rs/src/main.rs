@@ -5,6 +5,7 @@ mod chat;
 mod model_header;
 mod picker;
 mod rag;
+mod vault;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,6 +74,41 @@ fn clear_screen() {
     }
 }
 
+/// What this launch does, from the command line (--version is handled before anything else).
+#[derive(Debug, PartialEq)]
+enum Flag {
+    Forget,
+    Encrypt,
+    Decrypt,
+    Run { ram_index: bool },
+}
+
+impl Flag {
+    fn parse(args: impl Iterator<Item = String>) -> Result<Flag, String> {
+        let (mut action, mut ram_index) = (None, false);
+        for a in args {
+            let f = match a.as_str() {
+                "--forget" => Flag::Forget,
+                "--encrypt" => Flag::Encrypt,
+                "--decrypt" => Flag::Decrypt,
+                "--ram-index" => {
+                    ram_index = true;
+                    continue;
+                }
+                other => return Err(format!("Unknown option {other}. Options: --ram-index, --forget, --encrypt, --decrypt, --version.")),
+            };
+            if action.replace(f).is_some() {
+                return Err("Use only one of --forget, --encrypt and --decrypt at a time.".into());
+            }
+        }
+        match action {
+            Some(_) if ram_index => Err("--ram-index only applies to a normal launch.".into()),
+            Some(f) => Ok(f),
+            None => Ok(Flag::Run { ram_index }),
+        }
+    }
+}
+
 fn fail(msg: &str) -> ! {
     println!("\n  [ERROR] {msg}\n{HELP}\n");
     exit(1);
@@ -90,14 +126,36 @@ fn main() {
         exe.parent().and_then(Path::parent).expect("facts must live in <drive>/.system/").to_path_buf()
     });
     let system_dir = root.join(".system");
-    if std::env::args().any(|a| a == "--forget") {
-        match rag::forget(&system_dir) {
-            Ok(true) => println!("  Deleted the saved RAG index (.system/rag). Files in data/ were not touched."),
-            Ok(false) => println!("  No saved RAG index to delete."),
-            Err(e) => fail(&format!("Could not delete .system/rag: {e}")),
+    let flag = Flag::parse(std::env::args().skip(1)).unwrap_or_else(|e| fail(&e));
+    match flag {
+        Flag::Forget => {
+            match rag::forget(&system_dir) {
+                Ok(true) => println!("  Deleted the saved RAG index (.system/rag). Files in data/ were not touched."),
+                Ok(false) => println!("  No saved RAG index to delete."),
+                Err(e) => fail(&format!("Could not delete .system/rag: {e}")),
+            }
+            if vault::is_on(&system_dir) {
+                println!("  Your encrypted documents in .system/vault were kept; 'facts --decrypt' turns encryption off.");
+            }
+            return;
         }
-        return;
+        Flag::Encrypt => {
+            match rag::encrypt_cmd(&root, &system_dir) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
+        Flag::Decrypt => {
+            match rag::decrypt_cmd(&root, &system_dir) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
+        Flag::Run { .. } => {}
     }
+    let ram_index = flag == Flag::Run { ram_index: true };
     let plat = platform();
     let engine = engine_dir(&system_dir, plat);
 
@@ -143,7 +201,6 @@ fn main() {
     let ctx = if ram_gb >= 30.0 { 32768 } else if ram_gb >= 15.0 { 16384 } else { 8192 };
 
     // --ram-index: build the index in memory and save nothing (no consent needed).
-    let ram_index = std::env::args().any(|a| a == "--ram-index");
     let rag_plan = rag::plan(&root, &system_dir, ram_gb, ram_index);
 
     println!("  Choosing the best model for this PC...");
@@ -214,14 +271,15 @@ fn main() {
 /// launch (plain chat still runs) with the reason shown.
 fn start_rag(root: &Path, system_dir: &Path, engine: &Path, plan: rag::Plan, persist: bool) -> Option<rag::Rag> {
     let off = |why: &str| println!("  RAG: off ({why})");
-    let (model, files) = match plan {
+    let (model, files, vault) = match plan {
         rag::Plan::Off(why) => {
             off(&why);
             return None;
         }
-        rag::Plan::On { model, files } => (model, files),
+        rag::Plan::On { model, files, vault } => (model, files, vault),
     };
-    println!("  Documents: {} file(s) in data/, embedding model {}", files.len(), model.name);
+    let place = if vault.is_some() { "in the vault (encrypted)" } else { "in data/" };
+    println!("  Documents: {} file(s) {place}, embedding model {}", files.len(), model.name);
     // Whole input in one batch (embedding models aren't causal); CPU, so it never competes for VRAM.
     let n = model.ctx.to_string();
     let extra = ["--embedding", "-b", &n, "-ub", &n, "-np", "1"];
@@ -237,11 +295,32 @@ fn start_rag(root: &Path, system_dir: &Path, engine: &Path, plan: rag::Plan, per
         off(&e);
         return None;
     }
-    match rag::Rag::open(root, system_dir, model, files, server, persist) {
+    match rag::Rag::open(root, system_dir, model, files, vault, server, persist) {
         Ok(r) => Some(r),
         Err(e) => {
             off(&format!("indexing failed: {e}"));
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Flag;
+
+    fn parse(args: &[&str]) -> Result<Flag, String> {
+        Flag::parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn command_line_flags() {
+        assert_eq!(parse(&[]), Ok(Flag::Run { ram_index: false }));
+        assert_eq!(parse(&["--ram-index"]), Ok(Flag::Run { ram_index: true }));
+        assert_eq!(parse(&["--encrypt"]), Ok(Flag::Encrypt));
+        assert_eq!(parse(&["--decrypt"]), Ok(Flag::Decrypt));
+        assert_eq!(parse(&["--forget"]), Ok(Flag::Forget));
+        assert!(parse(&["--encrypt", "--decrypt"]).is_err());
+        assert!(parse(&["--forget", "--ram-index"]).is_err());
+        assert!(parse(&["--encrpyt"]).unwrap_err().contains("Unknown option --encrpyt"));
     }
 }

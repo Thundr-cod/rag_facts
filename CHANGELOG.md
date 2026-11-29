@@ -6,6 +6,20 @@ For setup help see [README.md](README.md).
 
 ---
 
+## facts 0.0.5 — Optional encryption (M5, unreleased)
+
+- **Opt-in passphrase encryption** for your documents and the RAG index, off unless you choose it: answer `y` to `Protect your documents with a passphrase? [y/N]` after the first-use `yes`, or run `facts --encrypt`. The limits are shown first (forgotten passphrase = documents gone; flash wear-levelling may keep deleted plaintext; file names, models, engines and the model pick are not encrypted), and the passphrase is typed twice with no echo.
+- **Vault:** each `.txt` / `.md` / `.pdf` in `data/` is encrypted into `.system/vault/<same path>.age`, decrypted from disk once to check it, and only then is the plaintext deleted; a failed check keeps the plaintext and warns. Files added later are vaulted at the next launch or `/reindex`; a newer plaintext replaces the vaulted copy.
+- **Encrypted index:** `.system/rag/index.bin.age`, written atomically (temp file + rename; the temp file holds ciphertext only). Documents and index are decrypted into memory only; no decrypted temp files. Plaintext buffers and the passphrase are zeroed when dropped.
+- **Each launch** asks for the passphrase before RAG loads (before the model picker, so you aren't asked mid-benchmark). Enter: `RAG: off (no passphrase)`, plain chat. Three wrong tries: `RAG: off (wrong passphrase 3 times)`. A normal launch decrypts only a check file and the index (about 2 s); documents are decrypted only when they need indexing.
+- **`facts --decrypt`** puts plaintext copies back in `data/` (a newer file already there wins), checks each one, keeps the index as plain `index.bin` without re-embedding, and removes `.system/vault/`.
+- **`--forget`** deletes the encrypted index but keeps the vault, and says so. **`--ram-index`** with encryption decrypts the vault into memory and saves no index.
+- **Format of record:** standard age files (scrypt passphrase, work factor fixed at 2^18 so a drive encrypted on a fast PC still opens on a slow one): `age -d` opens them without `facts`.
+- **Command line:** unknown options and conflicting ones (`--encrypt --decrypt`, `--forget --ram-index`) are now errors instead of being ignored.
+- Without a terminal (piped input) the passphrase prompt reads a plain line, so scripted tests work; in a console it doesn't echo.
+- New crates: `age` 0.12 (no default features), `rpassword` 7, `zeroize`; all pure Rust. Windows .exe 2.2 MB → 2.6 MB.
+- Messages say "documents" instead of "data/" where encrypted files live in the vault (`No matching documents.`, `Indexing documents:`).
+
 ## facts 0.0.4 — PDF, commands, `--ram-index` (M4, unreleased)
 
 - **PDF:** `.pdf` files in `data/` are indexed page by page (pure-Rust `pdf-extract`, no C code; Windows .exe 1.0 MB → 2.2 MB). Each chunk keeps its page, so tags and citations read `[1] report.pdf p.4`. PDFs with no text (scans) and damaged or password-protected ones are skipped, and every launch lists them (`[WARNING] Skipped data/...: reason`) until the file changes. Extraction runs on its own thread with a large stack, so a PDF that crashes the parser skips that file instead of ending the launch.
