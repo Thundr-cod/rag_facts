@@ -1,12 +1,14 @@
 //! Model picker (port of pick-model.ps1 + bench-decide.ps1).
 //! Keeps every .gguf in .system that fits this PC's memory, benchmarks a few (biggest first,
 //! GPU vs CPU) and picks the biggest one that runs at MIN_TPS or faster. The pick is cached per
-//! computer and per set of model files in .system/.model-choice-<PC>.txt (same format as the
-//! PowerShell picker, so existing caches keep working).
+//! computer and per set of model files in .system/.model-choice-<PC id>.txt (same contents as the
+//! PowerShell picker's cache; its host-named file is renamed to the id on first use).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const MIN_TPS: f64 = 5.0; // below this, chat is slower than reading speed
 const MAX_CANDIDATES: usize = 3; // each benchmark takes ~30-90 s
@@ -91,13 +93,38 @@ pub fn decide(gpu: Option<f64>, cpu: Option<f64>) -> Option<(Device, f64, f64)> 
     }
 }
 
+/// A benchmark that takes longer than this is stuck (a normal one takes 30-90 s) and counts as failed.
+const BENCH_TIMEOUT: Duration = Duration::from_secs(300);
+
 fn bench(bench_exe: &Path, model: &Path, ngl: &str) -> Option<f64> {
-    let out = Command::new(bench_exe)
+    let mut child = Command::new(bench_exe)
         .arg("-m").arg(model)
         .args(["-ngl", ngl, "-p", "0", "-n", "32", "--no-warmup"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    parse_tps(&String::from_utf8_lossy(&out.stdout))
+    // Read on a thread so a full pipe can't stall the benchmark while we wait.
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < BENCH_TIMEOUT => std::thread::sleep(Duration::from_millis(200)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    parse_tps(&reader.join().ok()?)
 }
 
 pub fn list_models(system_dir: &Path) -> Vec<Model> {
@@ -128,8 +155,10 @@ pub fn signature(models: &[Model], ctx: u32) -> String {
     format!("{}|ctx={ctx}", parts.join(";"))
 }
 
-/// Parses a cached line "OK|<path>|GPU|<tps>|<other>".
-pub fn parse_pick(line: &str) -> Option<Pick> {
+/// Parses a cached line "OK|<model file>|GPU|<tps>|<other>". Only the file name counts, found in
+/// `system_dir`, so the pick survives a new drive letter or mount point (older caches, like the
+/// PowerShell picker's, hold a full path).
+pub fn parse_pick(line: &str, system_dir: &Path) -> Option<Pick> {
     let f: Vec<&str> = line.split('|').collect();
     if f.len() < 4 || f[0] != "OK" {
         return None;
@@ -139,7 +168,8 @@ pub fn parse_pick(line: &str) -> Option<Pick> {
         "CPU" => Device::Cpu,
         _ => return None,
     };
-    Some(Pick { path: PathBuf::from(f[1]), device, tps: f[3].parse().ok()? })
+    let name = f[1].rsplit(['/', '\\']).next()?;
+    Some(Pick { path: system_dir.join(name), device, tps: f[3].parse().ok()? })
 }
 
 /// NVIDIA VRAM in GB, 0 when there is none (-ngl auto spills what doesn't fit into RAM).
@@ -153,6 +183,13 @@ pub fn nvidia_vram_gb() -> f64 {
         .map_or(0.0, |mib| mib / 1024.0)
 }
 
+/// A stable id for this computer that doesn't reveal its name: FNV-1a of the host name, in hex.
+/// (Not a secret against someone who guesses names, just not readable at a glance.)
+pub fn pc_id(host: &str) -> String {
+    let h = host.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    format!("{h:016x}")
+}
+
 /// `budget` = usable GB for model + context. `prefer_small` benches smallest first (Intel Macs:
 /// CPU-only, where Q8 pushes a 16 GB Mac into swap, so the old launcher always used Q4).
 pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &str, prefer_small: bool) -> Result<Pick, String> {
@@ -161,12 +198,18 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
         return Err("No .gguf model files found in the .system folder.".into());
     }
 
-    let cache_file = system_dir.join(format!(".model-choice-{host}.txt"));
+    let cache_file = system_dir.join(format!(".model-choice-{}.txt", pc_id(host)));
+    // Older launchers named the file after the computer; rename it so the drive doesn't list
+    // every PC it ran on, and the pick survives.
+    let old = system_dir.join(format!(".model-choice-{host}.txt"));
+    if old.exists() && fs::rename(&old, &cache_file).is_err() {
+        let _ = fs::remove_file(&old);
+    }
     let sig = signature(&models, ctx);
     if let Ok(text) = fs::read_to_string(&cache_file) {
         let mut lines = text.lines();
         if lines.next() == Some(sig.as_str()) {
-            if let Some(p) = lines.next().and_then(parse_pick).filter(|p| p.path.exists()) {
+            if let Some(p) = lines.next().and_then(|l| parse_pick(l, system_dir)).filter(|p| p.path.exists()) {
                 return Ok(p);
             }
         }
@@ -197,7 +240,7 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
             continue;
         };
         if tps >= MIN_TPS {
-            let line = format!("OK|{}|{}|{tps}|{other}", m.path.display(), device.label());
+            let line = format!("OK|{}|{}|{tps}|{other}", m.name, device.label());
             // Only cache when both devices were measured; a one-sided result may be a transient failure.
             if other > 0.0 {
                 let _ = fs::write(&cache_file, format!("{sig}\n{line}\n"));
@@ -266,9 +309,20 @@ mod tests {
     }
 
     #[test]
+    fn pc_id_hides_the_name() {
+        assert_eq!(pc_id(""), "cbf29ce484222325"); // FNV-1a offset basis
+        assert_eq!(pc_id("a"), "af63dc4c8601ec8c"); // published FNV-1a 64 test vector
+        assert_ne!(pc_id("JOHNS-LAPTOP"), pc_id("johns-laptop2"));
+        assert!(!pc_id("JOHNS-LAPTOP").contains("JOHN"));
+    }
+
+    #[test]
     fn reads_powershell_cache_line() {
-        let p = parse_pick(r"OK|D:\facts\.system\Qwen3.5-4B-abliterated.Q8_0.gguf|GPU|94.52|9.33").unwrap();
+        let sys = Path::new("E:/facts/.system");
+        let p = parse_pick(r"OK|D:\facts\.system\Qwen3.5-4B-abliterated.Q8_0.gguf|GPU|94.52|9.33", sys).unwrap();
         assert_eq!((p.device, p.tps), (Device::Gpu, 94.52));
-        assert!(parse_pick("FAIL|nope").is_none());
+        assert_eq!(p.path, sys.join("Qwen3.5-4B-abliterated.Q8_0.gguf"), "old full path, new drive letter");
+        assert_eq!(parse_pick("OK|small.gguf|CPU|8|0", sys).unwrap().path, sys.join("small.gguf"));
+        assert!(parse_pick("FAIL|nope", sys).is_none());
     }
 }

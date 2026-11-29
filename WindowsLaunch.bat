@@ -3,8 +3,9 @@
 title facts.
 chcp 65001 <nul >nul
 
-:: Kill an engine left running by a crashed session (it would hold RAM and VRAM).
-taskkill /F /IM llama-server.exe /T <nul >nul 2>&1
+:: Kill an engine left running by a crashed session (it would hold RAM and VRAM). Only this
+:: drive's engine: a llama-server the user runs for something else is left alone.
+powershell -NoProfile -Command "$s = [IO.Path]::GetFullPath('%~dp0.system\'); Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($s, 'OrdinalIgnoreCase') } | Stop-Process -Force" <nul >nul 2>&1
 
 :: Remove the "downloaded from the internet" mark so SmartScreen doesn't block the unsigned files.
 powershell -NoProfile -Command "Get-ChildItem -LiteralPath '%~dp0.system' -Recurse -File | Unblock-File" <nul >nul 2>&1

@@ -43,7 +43,7 @@
 
      1. Open the .system folder (it is hidden, so turn on
         "show hidden files" first).
-     2. Delete .model-choice-<PC name>.txt.
+     2. Delete every .model-choice-*.txt file.
      3. Run the launcher again.
 
   On Macs the pick also depends on how much memory is free at

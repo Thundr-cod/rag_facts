@@ -3,8 +3,8 @@
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SYSTEM_DIR="$ROOT_DIR/.system"
 
-# Kill an engine left running by a crashed session.
-killall llama-server 2>/dev/null
+# Kill an engine left running by a crashed session (only this drive's, matched by its path).
+pkill -f "^$SYSTEM_DIR/(x86_64/)?llama-server" 2>/dev/null
 
 # Unsigned files from a download are quarantined by Gatekeeper; clear that and make them runnable.
 xattr -r -d com.apple.quarantine "$SYSTEM_DIR" 2>/dev/null

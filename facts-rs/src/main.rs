@@ -127,6 +127,20 @@ fn main() {
     });
     let system_dir = root.join(".system");
     let flag = Flag::parse(std::env::args().skip(1)).unwrap_or_else(|e| fail(&e));
+    {
+        let (root, system_dir) = (root.clone(), system_dir.clone());
+        // Ctrl+C reaches llama-server too (same console), so only the wipe is left to do here.
+        // It may come during a hidden passphrase prompt, which turned echo off: turn it back on, or
+        // a Mac or Linux terminal stays blind after facts exits.
+        let _ = ctrlc::set_handler(move || {
+            if !cfg!(windows) {
+                let _ = Command::new("stty").arg("echo").status();
+            }
+            wipe(&root, &system_dir);
+            clear_screen();
+            exit(0);
+        });
+    }
     match flag {
         Flag::Forget => {
             match rag::forget(&system_dir) {
@@ -168,15 +182,6 @@ fn main() {
     println!("----------------------------------------------------------------");
 
     wipe(&root, &system_dir);
-    {
-        let (root, system_dir) = (root.clone(), system_dir.clone());
-        // Ctrl+C reaches llama-server too (same console), so only the wipe is left to do here.
-        let _ = ctrlc::set_handler(move || {
-            wipe(&root, &system_dir);
-            clear_screen();
-            exit(0);
-        });
-    }
     println!("  Cache Status: Wiped Clean [Zero-Log Mode]");
 
     let mut sys = System::new();
@@ -250,7 +255,7 @@ fn main() {
     println!("  {}", chat::COMMANDS);
     println!("----------------------------------------------------------------\n");
 
-    chat::chat_loop(&server, rag.as_mut());
+    chat::chat_loop(&server, rag.as_mut(), ctx);
 
     let _ = server.child.kill();
     let _ = server.child.wait();

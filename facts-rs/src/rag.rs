@@ -28,6 +28,8 @@ const TOP_K: usize = 5;
 const MIN_SCORE: f32 = 0.52;
 const CHARS_PER_TOKEN: usize = 4; // English estimate; chunks are checked against the real tokenizer
 const BATCH: usize = 16;
+const MIN_MODEL_CTX: i64 = 64; // below this the chunker has no room to work (real models: 512+)
+const PDF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct EmbedModel {
     pub path: PathBuf,
@@ -198,6 +200,10 @@ pub fn find_model(system_dir: &Path) -> Result<EmbedModel, String> {
             println!("  [WARNING] Skipping {name} in .system/embed: not an embedding model.");
             continue;
         };
+        if ctx < MIN_MODEL_CTX || dim < 1 {
+            println!("  [WARNING] Skipping {name} in .system/embed: its header gives an unusable input limit ({ctx} tokens) or vector size ({dim}).");
+            continue;
+        }
         let bytes = e.metadata().map_or(0, |m| m.len());
         found.push(EmbedModel { path: e.path(), name, bytes, ctx: ctx as usize, dim: dim as usize });
     }
@@ -256,6 +262,9 @@ fn open_vault(root: &Path, system_dir: &Path, vault: Option<Vault>) -> Result<Va
     for w in v.absorb(&data_dir(root)) {
         println!("  [WARNING] {w}");
     }
+    // An unencrypted index left over (e.g. --encrypt couldn't encrypt it) is a plain copy of the
+    // documents; drop it even on --ram-index launches, which never save.
+    let _ = fs::remove_file(index_path(system_dir));
     Ok(v)
 }
 
@@ -305,12 +314,12 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
 }
 
 /// Points index entries at the same documents after they moved (data/ <-> vault): an entry that
-/// matched `before` exactly is replaced by the entry with the same path in `after`, so unchanged
-/// documents aren't embedded again.
-fn remap(index: &mut Index, before: &[FileEntry], after: &[FileEntry]) {
+/// matched `before` exactly is replaced by the entry `after` gives for its old path (old path,
+/// new entry), so unchanged documents aren't embedded again.
+fn remap(index: &mut Index, before: &[FileEntry], after: &[(String, FileEntry)]) {
     for e in &mut index.files {
         if before.contains(e) {
-            if let Some(a) = after.iter().find(|a| a.path == e.path) {
+            if let Some((_, a)) = after.iter().find(|(old, _)| *old == e.path) {
                 *e = a.clone();
             }
         }
@@ -322,16 +331,30 @@ pub fn encrypt_cmd(root: &Path, system_dir: &Path) -> Result<String, String> {
     if vault::is_on(system_dir) {
         return Ok("Encryption is already on.".into());
     }
-    let Some(mut v) = setup_vault(system_dir)? else { return Ok("Encryption not turned on.".into()) };
+    let Some(v) = setup_vault(system_dir)? else { return Ok("Encryption not turned on.".into()) };
+    encrypt_with(root, system_dir, v)
+}
+
+/// `--encrypt` after the passphrase: everything but the questions, so tests can run it.
+fn encrypt_with(root: &Path, system_dir: &Path, mut v: Vault) -> Result<String, String> {
     let data = data_dir(root);
     let before = scan(&data);
     for w in v.absorb(&data) {
         println!("  [WARNING] {w}");
     }
     if let Some(mut index) = load(system_dir, None) {
-        remap(&mut index, &before, &v.scan());
-        save(system_dir, &index, Some(&v)).map_err(|e| format!("could not encrypt the index ({e})"))?;
+        let after: Vec<(String, FileEntry)> = v.scan().into_iter().map(|f| (f.path.clone(), f)).collect();
+        remap(&mut index, &before, &after);
+        if let Err(e) = save(system_dir, &index, Some(&v)) {
+            // Never leave a plain copy of documents that are now encrypted.
+            let _ = fs::remove_file(index_path(system_dir));
+            return Err(format!(
+                "Encryption is on and your documents are in .system/vault, but the index could not be encrypted ({e}). The unencrypted index was deleted; it is rebuilt at the next launch."
+            ));
+        }
     }
+    // A plain index the load above couldn't read (damaged, old format) goes too.
+    let _ = fs::remove_file(index_path(system_dir));
     v.clear_cache();
     Ok("Encryption is on. Your documents are in .system/vault; each launch asks for the passphrase.".into())
 }
@@ -342,23 +365,62 @@ pub fn decrypt_cmd(root: &Path, system_dir: &Path) -> Result<String, String> {
     if !vault::is_on(system_dir) {
         return Ok("Encryption is not on.".into());
     }
-    let mut v = vault::ask_unlock(system_dir, "cancel").map_err(|e| match e {
+    let v = vault::ask_unlock(system_dir, "cancel").map_err(|e| match e {
         Unlock::Skipped => "Nothing changed (no passphrase).".to_string(),
         Unlock::Wrong => "Wrong passphrase. Nothing changed.".to_string(),
         Unlock::Failed(why) => format!("Could not open the vault: {why}"),
     })?;
+    decrypt_with(root, system_dir, v, &mut |unreadable| {
+        println!("  These documents could not be decrypted (damaged?):");
+        for f in unreadable {
+            println!("    {f}");
+        }
+        ask(&format!(
+            "  Turn encryption off anyway? They are kept, still encrypted, in data/{}/ [y/N]: ",
+            vault::UNREADABLE
+        ))
+        .eq_ignore_ascii_case("y")
+    })
+}
+
+/// `--decrypt` after the passphrase. `go_on` is asked (with the list) when some documents can't
+/// be decrypted; no keeps encryption on.
+fn decrypt_with(root: &Path, system_dir: &Path, mut v: Vault, go_on: &mut dyn FnMut(&[String]) -> bool) -> Result<String, String> {
     let before = v.scan();
     let data = data_dir(root);
-    let written = v.export(&data).map_err(|e| format!("Could not decrypt everything ({e}). The vault was kept."))?;
+    let out = v.export(&data).map_err(|e| format!("Could not decrypt everything ({e}). The vault was kept."))?;
+    for (from, to) in out.written.iter().filter(|(from, to)| from != to) {
+        println!("  data/{from} was already there and differs from the vaulted copy, so both were kept: the vaulted one is data/{to}.");
+    }
+    if !out.unreadable.is_empty() && !go_on(&out.unreadable) {
+        return Err(format!(
+            "Encryption stays on ({} document(s) could not be decrypted). The others are back in data/ too; the next launch encrypts them again.",
+            out.unreadable.len()
+        ));
+    }
     let index = load(system_dir, Some(&v));
     if let Some(mut index) = index {
-        let after: Vec<FileEntry> = scan(&data).into_iter().filter(|f| written.contains(&f.path)).collect();
+        let now = scan(&data);
+        let after: Vec<(String, FileEntry)> = out
+            .written
+            .iter()
+            .filter_map(|(from, to)| Some((from.clone(), now.iter().find(|f| f.path == *to)?.clone())))
+            .collect();
         remap(&mut index, &before, &after);
         save(system_dir, &index, None).map_err(|e| format!("could not save the index ({e})"))?;
     }
+    if !out.unreadable.is_empty() {
+        v.set_aside(&data, &out.unreadable)
+            .map_err(|e| format!("Could not move the unreadable documents out of .system/vault ({e}). Encryption stays on."))?;
+    }
     let _ = fs::remove_file(index_age_path(system_dir));
     v.remove().map_err(|e| format!("Documents are back in data/, but .system/vault could not be removed ({e})."))?;
-    Ok(format!("Encryption is off. {} document(s) are back in data/.", written.len()))
+    let aside = if out.unreadable.is_empty() {
+        String::new()
+    } else {
+        format!(" {} unreadable one(s) are in data/{}/.", out.unreadable.len(), vault::UNREADABLE)
+    };
+    Ok(format!("Encryption is off. {} document(s) are back in data/.{aside}", out.written.len()))
 }
 
 /// Byte positions where a chunk may start or end: paragraph and heading starts, plus word breaks
@@ -534,16 +596,13 @@ fn load(system_dir: &Path, vault: Option<&Vault>) -> Option<Index> {
 /// Saves the index through a temp file and a rename (replaces the old one in one step). With a
 /// vault only ciphertext is written, and a leftover unencrypted index is deleted.
 fn save(system_dir: &Path, index: &Index, vault: Option<&Vault>) -> io::Result<()> {
-    let dir = rag_dir(system_dir);
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(rag_dir(system_dir))?;
     let bytes = Zeroizing::new(bincode::serialize(index).map_err(io::Error::other)?);
     let (path, bytes) = match vault {
         None => (index_path(system_dir), bytes),
         Some(v) => (index_age_path(system_dir), Zeroizing::new(v.encrypt(&bytes)?)),
     };
-    let tmp = path.with_extension(if vault.is_some() { "age.tmp" } else { "bin.tmp" });
-    fs::write(&tmp, &*bytes)?;
-    fs::rename(tmp, path)?;
+    vault::write_atomic(&path, &bytes)?;
     if vault.is_some() {
         match fs::remove_file(index_path(system_dir)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -578,24 +637,70 @@ fn read_text(name: &str, bytes: Plain) -> Result<Vec<(u32, String)>, String> {
 }
 
 /// PDF text per page. Runs on its own thread with a large stack so a broken or hostile PDF that
-/// makes the parser panic or recurse deeply skips that file instead of ending the launch.
+/// makes the parser panic or recurse deeply skips that file instead of ending the launch, and one
+/// that makes it loop is skipped after PDF_TIMEOUT.
+// shortcut: a timed-out parser thread can't be stopped; it keeps one CPU core busy until facts exits.
 pub fn pdf_pages(bytes: Plain) -> Result<Vec<String>, String> {
-    let quiet = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {})); // the reason is shown as a skip warning instead
-    let result = std::thread::Builder::new()
+    pdf_pages_within(bytes, PDF_TIMEOUT)
+}
+
+const PDF_THREAD: &str = "facts-pdf";
+
+fn pdf_pages_within(bytes: Plain, limit: std::time::Duration) -> Result<Vec<String>, String> {
+    static QUIET: std::sync::Once = std::sync::Once::new();
+    QUIET.call_once(|| {
+        // PDF reader panics are shown as a skip warning instead; every other panic as usual.
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().name() != Some(PDF_THREAD) {
+                default(info);
+            }
+        }));
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(PDF_THREAD.into())
         .stack_size(64 << 20)
-        .spawn(move || pdf_extract::extract_text_from_mem_by_pages(&bytes).map_err(|e| e.to_string()))
-        .map_err(|e| e.to_string())
-        .and_then(|t| t.join().unwrap_or_else(|_| Err("the PDF reader crashed on this file".into())));
-    std::panic::set_hook(quiet);
-    result.map_err(|e| format!("could not read this PDF ({e})"))
+        .spawn(move || {
+            let pages = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pdf_extract::extract_text_from_mem_by_pages(&bytes).map_err(|e| e.to_string())));
+            let _ = tx.send(pages.unwrap_or_else(|_| Err("the PDF reader crashed on this file".into())));
+        })
+        .map_err(|e| format!("could not read this PDF ({e})"))?;
+    match rx.recv_timeout(limit) {
+        Ok(r) => r.map_err(|e| format!("could not read this PDF ({e})")),
+        Err(_) => Err(format!("could not read this PDF (still not done after {} s)", limit.as_secs())),
+    }
+}
+
+/// A new index holding the chunks, vectors and skip notes of every unchanged file, renumbered to
+/// its place in `files`. `keep` and `fresh` come from `diff(&old.files, files)`.
+fn carry_over(model: &EmbedModel, files: &[FileEntry], old: &Index, keep: &[usize], fresh: &[usize]) -> Index {
+    let mut index = Index::new(model);
+    // Old chunks grouped by file once, so this is one pass, not files x chunks.
+    let mut by_file = vec![vec![]; old.files.len()];
+    for (c, chunk) in old.chunks.iter().enumerate() {
+        if let Some(list) = by_file.get_mut(chunk.file as usize) {
+            list.push(c);
+        }
+    }
+    // keep lists the old id of each unchanged file, in the order of `files` (see diff).
+    let mut kept = keep.iter();
+    for new_id in (0..files.len()).filter(|i| fresh.binary_search(i).is_err()) {
+        let old_id = *kept.next().expect("diff keeps every file it doesn't refresh");
+        for &c in &by_file[old_id] {
+            index.chunks.push(Chunk { file: new_id as u32, ..old.chunks[c].clone() });
+            index.vectors.extend_from_slice(old.vector(c));
+        }
+        index.skipped.extend(old.skipped.iter().filter(|s| s.0 as usize == old_id).map(|s| (new_id as u32, s.1.clone())));
+    }
+    index
 }
 
 /// Brings `old` up to date with data/ (only new and changed files are embedded).
 /// Returns None when nothing changed.
 fn update(
     model: &EmbedModel,
-    files: Vec<FileEntry>,
+    mut files: Vec<FileEntry>,
     server: &Server,
     old: &Index,
     read: &mut dyn FnMut(&str) -> io::Result<Plain>,
@@ -605,25 +710,27 @@ fn update(
         return Ok(None);
     }
 
-    let mut index = Index::new(model);
+    let mut index = carry_over(model, &files, old, &keep, &fresh);
     let dim = model.dim;
-    for (new_id, f) in files.iter().enumerate() {
-        if let Some(&old_id) = keep.iter().find(|&&j| old.files[j] == *f) {
-            for (c, chunk) in old.chunks.iter().enumerate().filter(|(_, c)| c.file as usize == old_id) {
-                index.chunks.push(Chunk { file: new_id as u32, ..chunk.clone() });
-                index.vectors.extend_from_slice(old.vector(c));
-            }
-            index.skipped.extend(old.skipped.iter().filter(|s| s.0 as usize == old_id).map(|s| (new_id as u32, s.1.clone())));
-        }
-    }
 
     // Chunk new and changed files, checking each chunk against the model's real input limit.
     let target = model.target_tokens();
     let mut pending: Vec<Chunk> = vec![];
     let limit = model.ctx.saturating_sub(4); // room for the model's start/end tokens
+    let mut unread = vec![];
     for &i in &fresh {
         let f = &files[i];
-        let pages = match read(&f.path).map_err(|e| e.to_string()).and_then(|b| read_text(&f.path, b)) {
+        let bytes = match read_retrying(&mut *read, &f.path, READ_RETRIES, RETRY_WAIT) {
+            Ok(b) => b,
+            Err(e) => {
+                // A read that fails (antivirus lock, USB hiccup) isn't the file's fault: don't save
+                // it as skipped, try again next launch.
+                println!("\n  [WARNING] Could not read {} ({e}); it will be tried again next launch.", f.path);
+                unread.push(i);
+                continue;
+            }
+        };
+        let pages = match read_text(&f.path, bytes) {
             Ok(p) => p,
             Err(why) => {
                 index.skipped.push((i as u32, why)); // listed at launch, retried when the file changes
@@ -656,8 +763,35 @@ fn update(
     if total > 0 {
         println!();
     }
+    for i in unread {
+        files[i].size = NOT_READ; // matches no real file, so the next launch reads it again
+    }
     index.files = files;
     Ok(Some(index))
+}
+
+/// Size recorded for a file that couldn't be read, so the next diff treats it as changed.
+const NOT_READ: u64 = u64::MAX;
+const READ_RETRIES: usize = 3;
+const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Reads a document, trying again up to `retries` times, `wait` apart.
+fn read_retrying(
+    read: &mut dyn FnMut(&str) -> io::Result<Plain>,
+    path: &str,
+    retries: usize,
+    wait: std::time::Duration,
+) -> io::Result<Plain> {
+    let mut tries = 0;
+    loop {
+        match read(path) {
+            Err(_) if tries < retries => {
+                tries += 1;
+                std::thread::sleep(wait);
+            }
+            other => return other,
+        }
+    }
 }
 
 impl Rag {
@@ -971,8 +1105,114 @@ mod tests {
         let mut i = Index::new(&m);
         i.files = vec![f("a.md", 10, 1), f("b.md", 20, 2)];
         // b.md changed after it was indexed, so it must not be marked as up to date.
-        remap(&mut i, &[f("a.md", 10, 1), f("b.md", 21, 3)], &[f("a.md", 99, 9), f("b.md", 98, 9)]);
+        let moved = |old: &str, e| (old.to_string(), e);
+        remap(&mut i, &[f("a.md", 10, 1), f("b.md", 21, 3)], &[moved("a.md", f("a.md", 99, 9)), moved("b.md", f("b.md", 98, 9))]);
         assert_eq!(i.files, vec![f("a.md", 99, 9), f("b.md", 20, 2)]);
+        // A document that came back under a new name keeps its chunks under that name.
+        remap(&mut i, &[f("a.md", 99, 9)], &[moved("a.md", f("a (from vault).md", 5, 5))]);
+        assert_eq!(i.files[0], f("a (from vault).md", 5, 5));
+    }
+
+    fn tiny_model() -> EmbedModel {
+        EmbedModel { path: "x".into(), name: "bge.gguf".into(), bytes: 9, ctx: 512, dim: 1 }
+    }
+
+    fn chunk(file: u32, text: &str) -> Chunk {
+        Chunk { file, page: 0, offset: 0, text: text.into() }
+    }
+
+    #[test]
+    fn reads_are_retried_and_unread_files_come_back() {
+        let wait = std::time::Duration::ZERO;
+        let mut fails = 2;
+        let mut flaky = |_: &str| {
+            if fails > 0 {
+                fails -= 1;
+                Err(io::Error::other("locked"))
+            } else {
+                Ok(Zeroizing::new(b"ok".to_vec()))
+            }
+        };
+        assert_eq!(*read_retrying(&mut flaky, "a.md", 3, wait).unwrap(), b"ok", "third try works");
+        let mut calls = 0;
+        let mut broken = |_: &str| {
+            calls += 1;
+            Err(io::Error::other("gone"))
+        };
+        assert!(read_retrying(&mut broken, "a.md", 3, wait).is_err());
+        assert_eq!(calls, 4, "one try plus three retries");
+        // A file saved as not read is new again at the next launch.
+        let f = FileEntry { path: "a.md".into(), size: 5, mtime: 1 };
+        let saved = FileEntry { size: NOT_READ, ..f.clone() };
+        assert_eq!(diff(&[saved], &[f]), (vec![], vec![0]));
+    }
+
+    #[test]
+    fn unchanged_files_keep_their_chunks_renumbered() {
+        let f = |p: &str, size| FileEntry { path: p.into(), size, mtime: 1 };
+        let mut old = Index::new(&tiny_model());
+        old.files = vec![f("a.md", 1), f("b.md", 2), f("c.md", 3)];
+        // Chunks not grouped by file, like an index after a /reindex.
+        old.chunks = vec![chunk(2, "c1"), chunk(0, "a1"), chunk(2, "c2"), chunk(1, "b1")];
+        old.vectors = vec![3.0, 1.0, 3.5, 2.0];
+        old.skipped = vec![(1, "scan".into())];
+        let now = [f("b.md", 2), f("new.md", 9), f("c.md", 3)]; // a removed, new added
+        let (keep, fresh) = diff(&old.files, &now);
+        let i = carry_over(&tiny_model(), &now, &old, &keep, &fresh);
+        let got: Vec<(u32, &str, f32)> = i.chunks.iter().zip(&i.vectors).map(|(c, v)| (c.file, c.text.as_str(), *v)).collect();
+        assert_eq!(got, vec![(0, "b1", 2.0), (2, "c1", 3.0), (2, "c2", 3.5)]);
+        assert_eq!(i.skipped, vec![(0, "scan".to_string())]);
+    }
+
+    #[test]
+    fn encrypt_then_decrypt_keeps_documents_and_index() {
+        let root = crate::vault::tests::test_dir("cmds");
+        let (sys, data) = (root.join(".system"), root.join("data"));
+        fs::create_dir_all(data.join("sub")).unwrap();
+        for (p, t) in [("a.md", "alpha"), ("sub/b.txt", "beta"), ("c.md", "gamma")] {
+            fs::write(data.join(p), t).unwrap();
+        }
+        let mut index = Index::new(&tiny_model());
+        index.files = scan(&data);
+        index.chunks = vec![chunk(0, "alpha"), chunk(1, "gamma"), chunk(2, "beta")];
+        index.vectors = vec![1.0, 1.0, 1.0];
+        save(&sys, &index, None).unwrap();
+
+        let v = crate::vault::tests::quick(&sys, "pw");
+        encrypt_with(&root, &sys, v).unwrap();
+        assert!(scan(&data).is_empty(), "data/ moved into the vault");
+        assert!(!index_path(&sys).exists() && index_age_path(&sys).exists(), "only the encrypted index");
+        let v = Vault::unlock(&sys, "pw".to_string().into()).unwrap();
+        let enc = load(&sys, Some(&v)).unwrap();
+        assert_eq!(enc.files, v.scan(), "index points at the vaulted files: nothing re-embedded");
+
+        // Damage c.md in the vault. Saying no keeps encryption on.
+        fs::write(dir_of(&sys).join("c.md.age"), b"bad sector").unwrap();
+        let mut asked = vec![];
+        let no = decrypt_with(&root, &sys, v, &mut |u| {
+            asked = u.to_vec();
+            false
+        });
+        assert!(no.is_err() && vault::is_on(&sys));
+        assert_eq!(asked, vec!["c.md"]);
+
+        let v = Vault::unlock(&sys, "pw".to_string().into()).unwrap();
+        let msg = decrypt_with(&root, &sys, v, &mut |_| true).unwrap();
+        assert!(msg.contains("2 document(s) are back"), "{msg}");
+        assert!(!vault::is_on(&sys) && !index_age_path(&sys).exists());
+        assert_eq!(fs::read_to_string(data.join("sub/b.txt")).unwrap(), "beta");
+        assert!(data.join(vault::UNREADABLE).join("c.md.age").exists());
+        let plain = load(&sys, None).unwrap();
+        let now = scan(&data);
+        for f in ["a.md", "sub/b.txt"] {
+            let entry = plain.files.iter().find(|e| e.path == f).unwrap();
+            assert_eq!(Some(entry), now.iter().find(|e| e.path == f), "{f} matches data/: nothing re-embedded");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn dir_of(sys: &Path) -> PathBuf {
+        sys.join("vault")
     }
 
     /// Every file under `dir` modified since `since` (bounded size), for leak checks.

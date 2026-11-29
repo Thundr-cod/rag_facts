@@ -240,7 +240,7 @@
     intentional, not a bug: it keeps the AI out of swap so it
     stays fast. The pick is remembered for this Mac; to get
     Q8, close your other apps, delete
-    .system/.model-choice-<your Mac's name>.txt and relaunch.
+    .system/.model-choice-*.txt and relaunch.
 
     Intel Macs pick the smallest model that runs fast enough
     (normally Q4). That is also intentional; Q4 is the fast,
@@ -280,6 +280,11 @@
     16K on 16 GB, and 32K on 32 GB or more. If a conversation
     runs very long, that window fills up and things can get
     weird or grind to a halt.
+
+    facts. now summarizes the chat by itself when the window is
+    nearly full ("(Earlier messages were summarized.)") and goes
+    on; the summary is kept in memory only, like the chat. It
+    keeps the main points, not every detail.
 
     FIX: Type /clear and press Enter to start a fresh
     conversation, or exit (/exit or Ctrl+C) and relaunch.
@@ -523,11 +528,18 @@
   your documents. Press Enter to skip (plain chat only); after
   3 wrong tries it runs plain chat. Files you add to data later
   are encrypted into the vault at the next launch or /reindex.
-  Each file takes a second or two to encrypt, on purpose.
+  A file with the same name as a vaulted one replaces it if
+  it is newer; an older, different copy is kept as
+  "name (older copy).md".
 
   To turn it off, run:  /Volumes/facts/.system/facts-macos --decrypt
   It asks for the passphrase, puts your files back in data
   and deletes .system/vault.
+  A different file already in data with the same name is
+  kept; the vaulted one comes back as "name (from vault).md".
+  Files that can't be decrypted (damaged) are listed, and you
+  choose whether to finish anyway: they are then kept, still
+  encrypted, in data/unreadable from vault.
 
   KNOW THE LIMITS:
   - FORGOTTEN PASSPHRASE = DOCUMENTS GONE. Nobody can recover
@@ -540,10 +552,15 @@
   - File names stay readable in .system/vault. Models, engines
     and the model pick are not encrypted (nothing personal).
   - With --ram-index the vault is decrypted into memory each
-    launch (one or two seconds per file) and no index is saved.
+    launch and no index is saved. New files in data are still
+    moved into the vault (the only thing it writes).
+  - The hidden .key.age and .key-copy.age in .system/vault
+    hold the vault's key, locked with your passphrase. Never
+    delete them: without them the passphrase opens nothing.
   - The vault files are standard "age" files: if facts. is
     ever gone, the free age tool (age-encryption.org) opens
-    them with your passphrase:  age -d -o notes.md notes.md.age
+    them with your passphrase (run it inside .system/vault):
+      age -d -i .key.age -o notes.md notes.md.age
 
 ================================================================
   STILL NOT WORKING?
