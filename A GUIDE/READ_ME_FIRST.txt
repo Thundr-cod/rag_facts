@@ -246,8 +246,13 @@ license texts are included on this drive.
     example: WindowsLaunch.bat --ram-index). The copy is then
     kept in memory only and rebuilt every launch.
   - Anyone holding the drive can read the data folder and the
-    saved copy. Don't keep documents here that you wouldn't want
-    a finder of the drive to read.
+    saved copy, unless you turn on encryption: answer y to
+    "Protect your documents with a passphrase?" or start the
+    launcher program with --encrypt (--decrypt turns it off).
+    Your documents then move into .system/vault, locked with
+    your passphrase, and every launch asks for it (Enter skips
+    to plain chat). IF YOU FORGET THE PASSPHRASE, THE DOCUMENTS
+    ARE GONE: nobody can recover them.
 
   The troubleshooting guides have a full section on this.
 
@@ -353,7 +358,8 @@ license texts are included on this drive.
                          program, the AI engine and model files
                          (do not modify). If you said yes, it
                          also holds rag/, the searchable copy of
-                         your documents.
+                         your documents. With encryption on,
+                         vault/ holds your documents, encrypted.
 
 
 ================================================================

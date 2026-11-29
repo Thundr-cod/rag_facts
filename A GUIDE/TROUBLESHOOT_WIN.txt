@@ -67,6 +67,9 @@
                                     for this computer
     rag\index.bin                -- searchable copy of data\, only
                                     if you said yes (see ISSUE 16)
+    rag\index.bin.age, vault\    -- the same, plus your documents,
+                                    encrypted (only if you turned
+                                    encryption on, see ISSUE 16)
 
   If the launcher's pick seems wrong (e.g., your card is fast but
   the launcher chose CPU), delete that file and the launcher will
@@ -627,6 +630,15 @@
       You didn't type yes at the question above. Type yes on
       the next launch, or use --ram-index (below).
 
+    no passphrase
+      Encryption is on (see ENCRYPTION below) and you pressed
+      Enter at the passphrase question. Relaunch and type it
+      to use your documents.
+
+    wrong passphrase 3 times
+      Relaunch and try again (check Caps Lock and the keyboard
+      layout). A forgotten passphrase can't be reset.
+
     could not start the embedding engine / indexing failed
       Usually antivirus or not enough free memory. Close other
       apps and relaunch. If it keeps happening, run
@@ -634,6 +646,7 @@
       the index is rebuilt from scratch.
 
   "[WARNING] Skipped data/... : no text in this PDF":
+    (With encryption on it reads "Skipped scan.pdf in the vault".)
     The PDF is a scan or a photo: it holds pictures of pages,
     not text, and facts. can't read images. Save the document
     as a text PDF (or .txt) and put that in data instead. A PDF
@@ -641,7 +654,7 @@
     "could not read this PDF". Skipped files are listed at
     every launch until you change or remove them.
 
-  "(No matching documents in data/. Answering from general
+  "(No matching documents. Answering from general
   knowledge.)":
     Nothing in your documents was close enough to the
     question. Ask with words that appear in the document, or
@@ -658,6 +671,7 @@
     It deletes .system\rag (your files in data are not
     touched). Emptying the data folder also deletes it at the
     next launch.
+    With encryption on, .system/vault (your documents) is kept.
 
   SAVE NOTHING AT ALL (--ram-index):
     Start the launcher with --ram-index: in a Command Prompt at
@@ -667,9 +681,46 @@
     never written to the drive (slower start, nothing to ask).
     The launch line says "(in memory only, not saved)".
 
-  PRIVACY NOTE: anyone holding the drive can open the data
-  folder and the saved index. Don't keep documents on the
-  drive that you wouldn't want someone who finds it to read.
+  ENCRYPTION (OPTIONAL, OFF UNLESS YOU TURN IT ON):
+  Without it, anyone holding the drive can open the data
+  folder and the saved index. With it, your documents and the
+  index are locked with a passphrase you choose.
+
+  To turn it on, answer y to "Protect your documents with a
+  passphrase? [y/N]" after the first yes, or run this in a
+  Command Prompt at the top of the drive (ISSUE 4, steps 1-4):
+    .system\facts-windows.exe --encrypt
+  Type the passphrase twice (nothing shows while you type).
+  Your files move from data into .system/vault (one .age file
+  each; every file is checked before the original is deleted)
+  and the index is saved as .system/rag/index.bin.age. Nothing
+  is ever decrypted back onto the drive, only into memory.
+
+  Every launch then asks for the passphrase before reading
+  your documents. Press Enter to skip (plain chat only); after
+  3 wrong tries it runs plain chat. Files you add to data later
+  are encrypted into the vault at the next launch or /reindex.
+  Each file takes a second or two to encrypt, on purpose.
+
+  To turn it off, run:  .system\facts-windows.exe --decrypt
+  It asks for the passphrase, puts your files back in data
+  and deletes .system/vault.
+
+  KNOW THE LIMITS:
+  - FORGOTTEN PASSPHRASE = DOCUMENTS GONE. Nobody can recover
+    them, not even us. Keep your own copy of anything you
+    can't afford to lose.
+  - Flash drives spread writes across the chip, so a file
+    deleted from data may still be recoverable with lab tools.
+    For the best protection, turn encryption on BEFORE you add
+    files.
+  - File names stay readable in .system/vault. Models, engines
+    and the model pick are not encrypted (nothing personal).
+  - With --ram-index the vault is decrypted into memory each
+    launch (one or two seconds per file) and no index is saved.
+  - The vault files are standard "age" files: if facts. is
+    ever gone, the free age tool (age-encryption.org) opens
+    them with your passphrase:  age -d -o notes.md notes.md.age
 
 ================================================================
   HOW TO CHECK IF RAM IS THE PROBLEM

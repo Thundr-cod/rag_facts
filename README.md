@@ -107,8 +107,18 @@ Put `.txt`, `.md` and `.pdf` files in the `data/` folder on the drive (subfolder
 - **Updating:** new and edited files are indexed at launch, or mid-chat with `/reindex`; removed files drop out of the index. Emptying `data/` deletes the index.
 - **Commands:** `/sources` shows the passages behind the last answer (file, page, match score, first words). `/rag off` / `/rag on` stop and resume using your documents for the session; `/rag` says which is on.
 - **Save nothing:** start with `--ram-index` (for example `WindowsLaunch.bat --ram-index`, `bash LinuxLaunch.sh --ram-index`) to build the index in memory every launch and write nothing to the drive. No consent question; the status line says `(in memory only, not saved)`. An index saved earlier is left as it is.
-- **Deleting:** run `facts --forget` (for example `.system\facts-windows.exe --forget`) to delete `.system/rag/`. Your files in `data/` are not touched.
-- Anyone holding the drive can read `data/` and the index. Optional passphrase encryption is planned for the next version.
+- **Deleting:** run `facts --forget` (for example `.system\facts-windows.exe --forget`) to delete `.system/rag/`. Your files in `data/` (and the encrypted vault, if encryption is on) are not touched.
+
+#### Optional encryption
+
+Without it, anyone holding the drive can read `data/` and the index. Encryption is off unless you turn it on: answer `y` to `Protect your documents with a passphrase? [y/N]` after the first `yes`, or run `facts --encrypt` (for example `.system\facts-windows.exe --encrypt`). You type the passphrase twice; nothing shows while you type.
+
+- **What happens:** each `.txt` / `.md` / `.pdf` in `data/` is encrypted into `.system/vault/<same path>.age`, decrypted once to check it, and only then is the plaintext deleted (a failed check keeps the plaintext and warns). The index is saved as `.system/rag/index.bin.age`. Documents and index are decrypted into memory only, never back onto the drive.
+- **Each launch** asks for the passphrase before loading your documents. Enter skips it (`RAG: off (no passphrase)`, plain chat); 3 wrong tries also give plain chat. Files you add to `data/` later are encrypted at the next launch or `/reindex`.
+- **Turning it off:** `facts --decrypt` asks for the passphrase, puts plaintext copies back in `data/`, keeps the index (unencrypted) and deletes `.system/vault/`.
+- **`--forget`** deletes the (encrypted) index but never the vault: that is your documents. **`--ram-index`** decrypts the vault into memory and saves no index.
+- **Format:** standard [age](https://age-encryption.org) files with an scrypt passphrase, so `age -d -o notes.md notes.md.age` opens them if `facts` is ever gone. Encrypting takes a second or two per file, on purpose (it makes guessing passphrases slow); a normal launch decrypts only a check file and the index.
+- **Limits:** a forgotten passphrase means the documents are gone, with no recovery. Flash drives spread writes across the chip, so plaintext deleted from `data/` may still be recoverable with lab tools; turn encryption on before adding files for the strongest protection. File names stay readable in `.system/vault/`. Models, engines and the per-PC model pick are not encrypted (nothing personal in them).
 
 Thinking mode is OFF for fast, direct answers. It and the context size are set in the launcher's source (`facts-rs/src/main.rs`); `A GUIDE/READ_ME_FIRST.txt` explains the trade-offs under ADVANCED TWEAKS.
 
@@ -141,7 +151,8 @@ facts (v1.5)/
     ├── windows/                   # Windows engine (+ llama-bench.exe)
     ├── linux/                     # Linux engine (+ llama-bench)
     ├── embed/                     # Embedding model for RAG (bge-small-en-v1.5)
-    ├── rag/index.bin              # Saved RAG index (only after you say yes)
+    ├── rag/index.bin              # Saved RAG index (only after you say yes; index.bin.age if encrypted)
+    ├── vault/                     # Your documents, encrypted (only if you turn encryption on)
     ├── Qwen3.5-4B-abliterated.Q8_0.gguf     # High performance model (~4.5GB)
     └── Qwen3.5-4B-abliterated.Q4_K_M.gguf   # Efficiency model (~2.7GB)
 ```
@@ -165,8 +176,9 @@ Full per-platform guides live in `A GUIDE/`. Quick hits:
 | `RAG: off (...)` at launch | The reason is in brackets: no files in `data/`, under 8GB RAM, no embedding model in `.system/embed/`, or you didn't type `yes`. Plain chat still works. Full list in the platform guide. |
 | `[WARNING] Skipped data/x.pdf: no text in this PDF` | It's a scan (images, no text). Save it as a text PDF or `.txt` and put that in `data/`. |
 | A new file in `data/` isn't used | Type `/reindex` (or relaunch). |
-| "No matching documents in data/" | Nothing was close enough to the question. Use words from the document; `/sources` shows what the last answer used. |
+| "No matching documents" | Nothing was close enough to the question. Use words from the document; `/sources` shows what the last answer used. |
 | Want the saved index gone | `facts --forget` (e.g. `.system\facts-windows.exe --forget`), or run with `--ram-index` to never save one. |
+| `RAG: off (no passphrase)` or `(wrong passphrase 3 times)` | Encryption is on: relaunch and type the passphrase. A forgotten passphrase can't be reset, and the encrypted documents are lost. |
 
 ## Tech Stack
 
