@@ -6,6 +6,17 @@ For setup help see [README.md](README.md).
 
 ---
 
+## facts 0.0.4 — PDF, commands, `--ram-index` (M4, unreleased)
+
+- **PDF:** `.pdf` files in `data/` are indexed page by page (pure-Rust `pdf-extract`, no C code; Windows .exe 1.0 MB → 2.2 MB). Each chunk keeps its page, so tags and citations read `[1] report.pdf p.4`. PDFs with no text (scans) and damaged or password-protected ones are skipped, and every launch lists them (`[WARNING] Skipped data/...: reason`) until the file changes. Extraction runs on its own thread with a large stack, so a PDF that crashes the parser skips that file instead of ending the launch.
+- **Chat commands:** `/sources` (passages behind the last answer: file, page, score, first words), `/reindex` (re-read `data/` without restarting; on failure the previous index stays), `/rag on|off` (and `/rag` for the current state). Unknown `/commands` print the list instead of going to the model. The `AI READY` banner lists them.
+- **`--ram-index`:** builds the index in memory each launch and writes nothing to the drive; no consent question, status `(in memory only, not saved)`. An index saved earlier is neither read, changed nor deleted.
+- **Launchers pass arguments on**, so `WindowsLaunch.bat --ram-index`, `bash LinuxLaunch.sh --ram-index` and `MacLaunch.command --ram-index` work.
+- **Index format 2** (page per chunk, skipped files): older indexes are rebuilt automatically on the next launch.
+- `MIN_SCORE` 0.52 re-checked with a browser-printed PDF: matches 0.61–0.88, unrelated questions and near-misses up to 0.51.
+- **A GUIDE rewritten for the Rust launcher:** `llama-server`, the model picker and its per-PC cache, `/clear` `/exit`, the new commands, and a new "Asking your documents" section in each troubleshooting guide (RAG off reasons, skipped PDFs, `--forget`, `--ram-index`). README troubleshooting table extended.
+- Encryption moved to M5.
+
 ## facts 0.0.3 — Ask your documents (M3, unreleased)
 
 - **RAG for `.txt` and `.md`:** drop files into `data/` and ask about them. Answers use the 5 best-matching passages and list the files they came from (`Sources: [1] notes.md`); a question that matches nothing is answered from general knowledge, and `facts` says so.

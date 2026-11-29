@@ -14,11 +14,16 @@
       window to your RAM (8K to 32K tokens); the model itself
       supports up to ~262K.
 
-    - Smart speed test (Windows and Linux). The first time you
-      launch it on a new computer, it runs a quick 30-second test
-      to see whether your GPU or your CPU is actually faster, then
-      always uses the faster one. (Macs skip it — Apple Silicon
-      always uses the Metal GPU, Intel Macs always use the CPU.)
+    - Smart model picker. The first time you launch it on a new
+      computer, it tests the models on your GPU and your CPU
+      (30-90 seconds per model) and runs the best one that is
+      fast on YOUR machine. Any .gguf model you add to the
+      .system folder is considered too.
+
+    - Ask your own documents. Put .txt, .md or .pdf files in the
+      data folder and ask questions about them. Answers name the
+      file (and PDF page) they came from. See ASK YOUR DOCUMENTS
+      below.
 
     - Tuned storage. The drive is formatted with larger clusters
       so the big AI model files load faster.
@@ -28,27 +33,21 @@
   starts in a terminal window. Fully offline, fully private.
 
 
-  USING THIS DRIVE ON DIFFERENT COMPUTERS  (Windows & Linux only)
+  USING THIS DRIVE ON DIFFERENT COMPUTERS
   ----------------------------------------------------------------
-  (Macs pick their engine automatically every launch and never
-  cache a speed test, so this section does not apply to them.)
-
-  On Windows and Linux the launcher remembers whether your CPU or
-  GPU was faster the first time you ran it, so it can skip the
-  30-second test on later launches. If you move the drive to a
-  different computer with different hardware, you may want it to re-test:
+  The launcher remembers its pick for each computer (by computer
+  name), so later launches skip the test. A new computer gets
+  tested automatically, and so does this one when you add or
+  remove a model. To force a re-test (for example after a
+  graphics driver update):
 
      1. Open the .system folder (it is hidden, so turn on
         "show hidden files" first).
-     2. Delete .gpu_verified and .cpu_mode if either one exists.
-        (Windows re-tests by itself on a new computer. To force
-        it, delete .model-choice-<PC name>.txt instead.)
-     3. Run the launcher again. The 30-second test repeats for
-        the new hardware.
+     2. Delete .model-choice-<PC name>.txt.
+     3. Run the launcher again.
 
-  Most people never need to do this. It only matters if you
-  regularly use the drive on several machines with very different
-  hardware.
+  On Macs the pick also depends on how much memory is free at
+  the time, so a busy Mac may pick the smaller model on purpose.
 
 
   A NOTE FOR INTEL MAC USERS
@@ -170,48 +169,87 @@ license texts are included on this drive.
   Terminal will launch and you will see the initialization
   process begin.
 
-  ON WINDOWS AND LINUX, the FIRST launch also runs a ~30-second
-  GPU vs CPU benchmark to figure out which is faster on your
-  hardware. This only happens once — the result is cached and
-  every launch after that is fast. (Macs skip this: Apple Silicon
-  always uses the GPU, Intel Macs always use the CPU.)
+  The FIRST launch on a new computer also tests the models on
+  your GPU and CPU to find the best fit, 30-90 seconds per model.
+  It says so on screen. This only happens once per computer: the
+  result is saved and every launch after that is fast.
 
-  After 30 seconds to a minute (or 60-90s on Linux first launch)
-  you will see the start prompt:
+  Then the model loads (10-60 seconds) and you will see:
 
-      > You are an expert consultant. You answer all
-        questions directly, objectively, and without
-        moralizing.
+      AI READY. Type below to chat.
 
-  When you can type next to the > symbol, the AI is ready to chat.
-  Type your question and press Enter.
+  followed by the > prompt. Type your question and press Enter.
 
 
   IMPORTANT LOADING TIPS:
 
-  - Windows does not provide a loading symbol in Terminal.
-    Be patient. It is working even if nothing appears to
-    be happening.
+  - The terminal shows no spinner while it works. Be patient.
+    It is working even if nothing appears to be happening.
 
-  - If the most recent output in the terminal ends in >
-    the model is loaded and ready.
+  - When you see "AI READY" and the > prompt, the model is
+    loaded and ready.
 
-  - If the terminal ends in ~ % (Mac) or $ (Linux) the model
-    did NOT load. See the troubleshooting guide for your
-    platform.
+  - If you see a line starting with [ERROR], the model did NOT
+    load. The line says why. See the troubleshooting guide for
+    your platform.
+
+
+  COMMANDS IN THE CHAT:
+
+    /clear      forget the conversation and start over
+    /exit       quit (Ctrl+C also quits)
+    /sources    show the document passages behind the last answer
+    /reindex    re-read the data folder without restarting
+    /rag off    stop using your documents for this session
+    /rag on     use them again
 
 
   HOW TO EXIT:
 
-  - Press Ctrl+C once to stop the current response.
-  - Press Ctrl+C twice to stop the conversation completely.
-  - Or type /bye and press Enter.
+  - Type /exit and press Enter, or press Ctrl+C.
 
   Your conversation is never saved. History files are wiped on
   every launch AND again when you exit, and the launcher clears
-  the chat off your screen when it closes. The only thing kept on
-  the drive is a tiny speed-test result (Windows/Linux only, see
-  above). Unplug when done.
+  the chat off your screen when it closes. The only things kept
+  on the drive are the model pick for each computer (see above)
+  and, only if you say yes, a searchable copy of your documents
+  (see ASK YOUR DOCUMENTS). Unplug when done.
+
+
+  ASK YOUR DOCUMENTS:
+
+  Put .txt, .md or .pdf files in the data folder at the top of
+  the drive (subfolders are fine; the launcher creates the
+  folder). At the next launch the AI reads them, and when you
+  ask a question it looks up the best-matching passages and
+  answers from them, naming its sources:
+
+      Sources: [1] report.pdf p.4
+
+  Questions your documents don't cover are answered from the
+  AI's general knowledge, and it tells you so.
+
+  - Needs 8 GB RAM and the small search model in .system/embed.
+    Without them the AI runs plain chat and says why.
+  - Scanned PDFs (pictures of pages) have no text and are
+    skipped with a warning. Save them as text first.
+  - THE ONE THING THAT IS SAVED: to search quickly, the launcher
+    keeps a searchable copy of your documents in
+    .system/rag/index.bin. It asks first, and saves nothing
+    unless you type yes. Every launch says that it exists.
+  - To delete that copy, start the launcher program with
+    --forget (for example on Windows, in a Command Prompt on
+    the drive: .system\facts-windows.exe --forget). Your files
+    in data are not touched. Emptying the data folder deletes
+    it too.
+  - To never save it, start the launcher with --ram-index (for
+    example: WindowsLaunch.bat --ram-index). The copy is then
+    kept in memory only and rebuilt every launch.
+  - Anyone holding the drive can read the data folder and the
+    saved copy. Don't keep documents here that you wouldn't want
+    a finder of the drive to read.
+
+  The troubleshooting guides have a full section on this.
 
 
   WHY DOES IT RUN IN TERMINAL?
@@ -224,8 +262,9 @@ license texts are included on this drive.
 
   HARDWARE REQUIREMENT DISCLAIMER:
 
-  Our script automatically determines your machine's available
-  RAM and will select the appropriate model:
+  The launcher automatically checks your machine's memory and
+  speed and selects the appropriate model. With the standard
+  models:
 
     16 GB RAM or more ... Q8 Model (High Performance)
     8 GB RAM ............ Q4 Model (Efficiency Mode)
@@ -247,12 +286,15 @@ license texts are included on this drive.
 
   ADVANCED TWEAKS (FOR THE CURIOUS):
 
-  The launchers are plain text scripts. You can open them with
-  any text editor (Notepad, TextEdit, nano) and tune two things.
-  Only change the exact lines named below. If you break a
-  launcher, download a fresh copy: github.com/WEAREOSE/facts
+  The launcher scripts now only start the launcher program
+  (.system/facts-windows.exe, facts-macos or facts-linux), and
+  the two settings below are built into that program. Changing
+  them means editing its source code (the facts-rs folder in the
+  GitHub repo: github.com/WEAREOSE/facts) and building it again
+  with Rust. For most people the built-in choices are the right
+  ones. What they are and what they cost:
 
-  1) THINKING MODE (off by default)
+  1) THINKING MODE (off)
 
   This model can "think" before it answers: it writes out a
   private chain of reasoning first, then gives the final answer.
@@ -267,17 +309,8 @@ license texts are included on this drive.
   once in a while it rambles too long. If it gets stuck, press
   Ctrl+C and relaunch.
 
-  To turn thinking ON:
-    Windows:  edit WindowsLaunch.bat, find the line containing
-              "--reasoning-budget 0" and delete that flag.
-    Linux:    edit LinuxLaunch.sh, same thing: delete
-              "--reasoning-budget 0".
-    Mac:      edit MacLaunch.command, find the lines starting
-              REASONING_FLAGS= (there are two, one for Apple
-              Silicon and one for Intel) and change the one for
-              your Mac to:  REASONING_FLAGS=""
-
-  To go back, restore the flag exactly as it was.
+  In the source: facts-rs/src/main.rs, the "reasoning" line
+  (--reasoning-budget 0, or --reasoning off on Intel Macs).
 
   2) CONTEXT SIZE (the AI's working memory)
 
@@ -297,11 +330,8 @@ license texts are included on this drive.
   and the machine will crawl or the model won't load. Bigger
   context also makes responses a little slower.
 
-  To change it: find CTX_SIZE in your launcher (a few lines pick
-  a size based on your RAM) and add your own line right BELOW
-  those, with the value you want:
-    Mac/Linux:  CTX_SIZE=65536
-    Windows:    set "CTX_SIZE=65536"
+  In the source: facts-rs/src/main.rs, the "let ctx" line that
+  picks a size from your RAM.
 
 
   WHAT'S ON THIS DRIVE:
@@ -316,9 +346,14 @@ license texts are included on this drive.
     TROUBLESHOOT_WIN.txt   Windows troubleshooting guide
     TROUBLESHOOT_MAC.txt   Mac troubleshooting guide
     TROUBLESHOOT_LINUX.txt Linux troubleshooting guide
+  data/                  Your documents for the AI to search
+                         (.txt, .md, .pdf; created at launch)
   LICENSES/              Open source license texts
-  .system/               Hidden folder containing the AI engine
-                         and model files (do not modify)
+  .system/               Hidden folder containing the launcher
+                         program, the AI engine and model files
+                         (do not modify). If you said yes, it
+                         also holds rag/, the searchable copy of
+                         your documents.
 
 
 ================================================================

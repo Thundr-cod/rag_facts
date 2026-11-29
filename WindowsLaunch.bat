@@ -21,5 +21,5 @@ if not exist "%~dp0.system\facts-windows.exe" (
 )
 
 cls
-"%~dp0.system\facts-windows.exe"
+"%~dp0.system\facts-windows.exe" %*
 pause

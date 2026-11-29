@@ -10,20 +10,25 @@
   Macs. The launcher detects your Mac automatically:
 
     - Apple Silicon (M1/M2/M3/M4): runs on the Metal GPU.
-      You'll see "Architecture: Apple Silicon [Metal GPU]"
-      when it starts.
-    - Intel Mac: runs on the CPU. You'll see
-      "Architecture: Intel Mac [CPU]" when it starts.
-      Intel is slower (roughly 7.7 tokens per second) but
-      fully supported and fully functional.
+      You'll see "Device: GPU" when it starts.
+    - Intel Mac: runs on the CPU. You'll see "Device: CPU"
+      when it starts. Intel is slower (roughly 7.7 tokens per
+      second) but fully supported and fully functional.
+
+  HOW THE LAUNCHER WORKS: MacLaunch.command clears Apple's
+  quarantine flag from the .system folder, then starts
+  .system/facts-macos. That program wipes chat history, picks
+  the best model for this Mac, starts the AI engine
+  (llama-server, which only listens on this computer) and
+  runs the chat. Nothing goes online.
 
   QUICK FIXES FIRST:
     1. Make sure you have the latest launcher.
        Download from:
          https://github.com/WEAREOSE/facts
-       Replace MacLaunch.command on the drive with the new
-       one. This fixes most issues people hit on macOS 14
-       and macOS 15.
+       Replace MacLaunch.command and .system/facts-macos on
+       the drive with the new ones. This fixes most issues
+       people hit on macOS 14 and macOS 15.
 
     2. Need help? Use our LLM Engineer at:
          https://opensourceeverything.io
@@ -119,8 +124,10 @@
 ================================================================
 
   CAUSE: macOS Gatekeeper blocks software that is not signed
-  with an Apple Developer certificate. llama.cpp is open-source
-  software and is not signed.
+  with an Apple Developer certificate. facts-macos and the
+  llama.cpp engine are open-source software and are not
+  signed by Apple (facts-macos is built in public on GitHub,
+  with SHA-256 checksums published for every release).
 
   FIX:
 
@@ -153,7 +160,7 @@
 
 
 ================================================================
-  ISSUE 4: "ERROR: No models found!"
+  ISSUE 4: "No .gguf model files found" / engine missing
 ================================================================
 
   CAUSE: The AI model files are missing from the .system
@@ -165,19 +172,22 @@
     2. Press Cmd+Shift+. (period) to show hidden files.
     3. You should see a folder called .system.
     4. Open it. You should see these files:
-       - llama-cli
+       - facts-macos
+       - llama-server
        - Qwen3.5-4B-abliterated.Q8_0.gguf
        - Qwen3.5-4B-abliterated.Q4_K_M.gguf
        - a folder called x86_64 (this holds the Intel Mac
          engine; Apple Silicon Macs don't use it, but it
          should still be there)
+       - a folder called embed (for asking your documents)
 
     If any of these files are missing, the drive may be
     corrupted. Contact us for a replacement (see bottom).
     Every drive is covered by our 30-day replacement
     guarantee.
 
-  RELATED ERROR: "[ERROR] AI engine not found for your Mac"
+  RELATED ERROR: "[ERROR] The AI engine (llama-server) is
+  missing from ..."
 
     This means the models are fine but the engine binary for
     your Mac's architecture is missing. Same fix: check the
@@ -223,18 +233,18 @@
     Safari, or Firefox before launching.
 
   NOTE ON Q8 vs Q4 (Apple Silicon):
-    The launcher picks the model quality automatically. On
-    Apple Silicon it loads the bigger Q8 model ("Loading:
-    High Performance (Q8)") only when you have 16 GB+ total
-    RAM AND about 8 GB+ currently free. If your 16 GB Mac is
-    busy, it will pick the smaller Q4 model ("Loading:
-    Efficiency Mode (Q4)") instead. That is intentional, not
-    a bug: it keeps the AI out of swap so it stays fast. If
-    you want Q8, close your other apps and relaunch.
+    The launcher picks the model automatically and shows it on
+    the "Loading:" line. On Apple Silicon it picks the biggest
+    model that fits your FREE memory, so a busy 16 GB Mac may
+    get the smaller Q4 model instead of Q8. That is
+    intentional, not a bug: it keeps the AI out of swap so it
+    stays fast. The pick is remembered for this Mac; to get
+    Q8, close your other apps, delete
+    .system/.model-choice-<your Mac's name>.txt and relaunch.
 
-    Intel Macs always use Q4 ("Loading: Efficiency Mode
-    (Q4, CPU-optimized)"). That is also intentional; Q4 is
-    the fast, stable choice on Intel.
+    Intel Macs pick the smallest model that runs fast enough
+    (normally Q4). That is also intentional; Q4 is the fast,
+    stable choice on Intel.
 
   CAUSE B -- USB port or adapter issue:
     If the drive is connected through a USB hub, dongle, or
@@ -271,11 +281,11 @@
     runs very long, that window fills up and things can get
     weird or grind to a halt.
 
-    FIX: Exit (Ctrl+C) and relaunch. The launcher wipes the
-    old context. Start a fresh conversation.
+    FIX: Type /clear and press Enter to start a fresh
+    conversation, or exit (/exit or Ctrl+C) and relaunch.
 
   CAUSE B -- Ghost process:
-    A previous llama-cli process may still be running in the
+    A previous llama-server process may still be running in the
     background, consuming resources. The launcher kills these
     automatically at startup, but if one is stuck:
 
@@ -283,7 +293,7 @@
     1. Open Terminal.
     2. Run:
 
-       killall llama-cli
+       killall llama-server
 
     3. Relaunch MacLaunch.command.
 
@@ -316,12 +326,7 @@
     v1.5 supports BOTH Apple Silicon (M1/M2/M3/M4) and Intel
     Macs. The launcher picks the right engine automatically,
     so architecture crashes should not happen on a healthy
-    drive.
-
-    If you see "[ERROR] Unsupported Mac architecture" at
-    launch, your Mac reported an architecture we don't ship
-    an engine for (extremely rare). Contact us with your Mac
-    model and we'll sort it out.
+    drive. If one does, contact us with your Mac model.
 
     HOW TO CHECK YOUR MAC:
     1. Click the Apple menu > About This Mac.
@@ -338,12 +343,10 @@
   from earlier prompts influences behavior.
 
   FIX:
-    1. Exit the session (Ctrl+C).
-    2. Relaunch MacLaunch.command.
-    3. The launcher wipes all context at every launch. The AI
-       starts fresh with no memory of the previous
-       conversation.
-    4. Rephrase your question. The abliterated model is
+    1. Type /clear and press Enter (or exit and relaunch
+       MacLaunch.command). The AI starts fresh with no memory
+       of the previous conversation.
+    2. Rephrase your question. The abliterated model is
        designed to answer directly, but rephrasing can help
        if a particular wording triggers legacy guardrails.
 
@@ -356,9 +359,7 @@
 
   NOTE ON THINKING MODE:
     Thinking mode (where the AI reasons out loud before
-    answering) is OFF by default for faster, cleaner answers.
-    If you want to turn it on, the steps are in
-    READ_ME_FIRST.txt on the drive, under ADVANCED TWEAKS.
+    answering) is OFF for faster, cleaner answers.
 
 
 ================================================================
@@ -403,6 +404,99 @@
     Every drive is covered by our 30-day replacement
     guarantee.
 
+
+================================================================
+  ISSUE 11: Asking your documents (data folder, RAG)
+================================================================
+
+  HOW IT WORKS:
+  Put .txt, .md or .pdf files in the data folder on the drive
+  (subfolders are fine). At launch, facts. reads them and, for
+  each question, hands the best-matching passages to the AI.
+  Answers name the files they used:
+
+      Sources: [1] report.pdf p.4, [2] notes.md
+
+  Before it saves anything the first time, it asks:
+
+      facts. will save searchable copies of the files in data/
+      on this drive. ... Type yes to continue
+
+  Answer yes to save a searchable copy (.system/rag/index.bin)
+  so later launches start fast. Anything else gives plain chat
+  for this launch and saves nothing. Your questions and the
+  answers are never saved either way.
+
+  COMMANDS IN THE CHAT:
+    /sources     the passages used for the last answer (file,
+                 page, match score, first words)
+    /reindex     re-read the data folder without restarting
+                 (after you add, edit or delete files)
+    /rag off     stop using your documents for this session
+    /rag on      start using them again
+    /clear       start a new conversation
+    /exit        quit
+
+  "RAG: off (...)" AT LAUNCH -- the reason is in brackets:
+
+    no .txt, .md or .pdf files in data/
+      Put your documents in the data folder at the top of the
+      drive (facts. creates it), then relaunch.
+
+    needs 8 GB RAM, this PC has ... GB
+      Asking documents runs a second, small AI next to the
+      chat model and needs 8 GB RAM. Plain chat still works.
+
+    no embedding model in .system/embed
+      The small search model is missing. Put
+      bge-small-en-v1.5-f16.gguf in .system/embed (your
+      antivirus may have removed it, see the issues above).
+
+    not allowed this launch; you'll be asked again next time
+      You didn't type yes at the question above. Type yes on
+      the next launch, or use --ram-index (below).
+
+    could not start the embedding engine / indexing failed
+      Usually antivirus or not enough free memory. Close other
+      apps and relaunch. If it keeps happening, run
+      this in Terminal:  /Volumes/facts/.system/facts-macos --forget and relaunch so
+      the index is rebuilt from scratch.
+
+  "[WARNING] Skipped data/... : no text in this PDF":
+    The PDF is a scan or a photo: it holds pictures of pages,
+    not text, and facts. can't read images. Save the document
+    as a text PDF (or .txt) and put that in data instead. A PDF
+    that is damaged or password-protected shows
+    "could not read this PDF". Skipped files are listed at
+    every launch until you change or remove them.
+
+  "(No matching documents in data/. Answering from general
+  knowledge.)":
+    Nothing in your documents was close enough to the
+    question. Ask with words that appear in the document, or
+    check with /sources what was found last time. Very short
+    questions match less well than full sentences.
+
+  THE ANSWER IGNORES A FILE I JUST ADDED:
+    New files are read at launch. Type /reindex to read them
+    without restarting.
+
+  DELETING THE SAVED COPY:
+    Run this in Terminal:  /Volumes/facts/.system/facts-macos --forget
+    It deletes .system/rag (your files in data are not
+    touched). Emptying the data folder also deletes it at the
+    next launch.
+
+  SAVE NOTHING AT ALL (--ram-index):
+    Start the launcher with --ram-index, for example
+    bash /Volumes/facts/MacLaunch.command --ram-index
+    The search index is then built in memory each launch and
+    never written to the drive (slower start, nothing to ask).
+    The launch line says "(in memory only, not saved)".
+
+  PRIVACY NOTE: anyone holding the drive can open the data
+  folder and the saved index. Don't keep documents on the
+  drive that you wouldn't want someone who finds it to read.
 
 ================================================================
   STILL NOT WORKING?

@@ -1,6 +1,6 @@
 [package]
 name = "facts"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 description = "Offline, zero-log AI launcher for the facts. flash drive"
 license = "MIT" # same as the launcher scripts (see README License)
@@ -14,6 +14,7 @@ serde_json = "1"
 bincode = "1" # the RAG index file
 sysinfo = "0.33"
 ctrlc = "3"
+pdf-extract = "0.12.1" # PDF text for RAG; pure Rust (lopdf), no network or C code
 
 [target.'cfg(windows)'.build-dependencies]
 # Version info in the .exe: unsigned binaries without it are flagged by antivirus more often.

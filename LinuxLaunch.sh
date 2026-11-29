@@ -19,5 +19,5 @@ if [ ! -x "$SYSTEM_DIR/facts-linux" ]; then
     read -p "  Press Enter to exit..."
     exit 1
 fi
-"$SYSTEM_DIR/facts-linux"
+"$SYSTEM_DIR/facts-linux" "$@"
 read -p "  Press Enter to close..."

@@ -14,13 +14,14 @@ use serde_json::json;
 use crate::chat::{self, Server};
 use crate::model_header;
 
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2; // 2: page per chunk, skipped files
 const CHUNKER_VERSION: u32 = 1;
 const PREFERRED_MODEL: &str = "bge-small-en-v1.5";
 pub const MIN_RAM_GB: f64 = 7.0; // "8 GB" machines report ~7.7 GB
 const TOP_K: usize = 5;
 // Cosine; below this a chunk is treated as unrelated. Tuned on bge-small-en-v1.5 (with its query
-// prefix): unrelated questions scored up to 0.48, real matches 0.56 and up.
+// prefix): unrelated questions scored up to 0.48, real matches 0.56 and up (M3, .txt/.md). Re-checked
+// in M4 with a browser-printed PDF: matches 0.61-0.88, unrelated questions and near-misses up to 0.51.
 const MIN_SCORE: f32 = 0.52;
 const CHARS_PER_TOKEN: usize = 4; // English estimate; chunks are checked against the real tokenizer
 const BATCH: usize = 16;
@@ -69,7 +70,8 @@ pub struct FileEntry {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Chunk {
     pub file: u32,
-    pub offset: u32,
+    pub page: u32, // 1-based PDF page; 0 for .txt and .md
+    pub offset: u32, // byte offset in the file (in the page for PDFs)
     pub text: String,
 }
 
@@ -83,6 +85,7 @@ pub struct Index {
     pub files: Vec<FileEntry>,
     pub chunks: Vec<Chunk>,
     vectors: Vec<f32>, // chunks.len() rows of `dim`
+    pub skipped: Vec<(u32, String)>, // (file id, why) for files that gave no text, listed every launch
 }
 
 impl Index {
@@ -134,7 +137,7 @@ pub fn forget(system_dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Every .txt / .md under data/ (recursive, hidden files skipped), sorted by path.
+/// Every .txt / .md / .pdf under data/ (recursive, hidden files skipped), sorted by path.
 pub fn scan(data: &Path) -> Vec<FileEntry> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<FileEntry>) {
         let Ok(entries) = fs::read_dir(dir) else { return };
@@ -148,7 +151,7 @@ pub fn scan(data: &Path) -> Vec<FileEntry> {
             let lower = name.to_lowercase();
             if meta.is_dir() {
                 walk(&e.path(), &rel, out);
-            } else if lower.ends_with(".txt") || lower.ends_with(".md") {
+            } else if [".txt", ".md", ".pdf"].iter().any(|e| lower.ends_with(e)) {
                 let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
                 out.push(FileEntry { path: rel, size: meta.len(), mtime });
             }
@@ -215,15 +218,18 @@ fn ask_consent() -> bool {
     answer.trim().eq_ignore_ascii_case("yes")
 }
 
-/// Decides whether RAG runs this launch. Asks for consent before the first index.
-pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64) -> Plan {
+/// Decides whether RAG runs this launch. Asks for consent before the first saved index; with
+/// `ram_only` (--ram-index) nothing is saved, so there's nothing to consent to.
+pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan {
     let data = data_dir(root);
     let _ = fs::create_dir_all(&data); // so users can see where documents go
     let files = scan(&data);
     if files.is_empty() {
-        // Every document was removed: drop the saved copies too.
-        let _ = forget(system_dir);
-        return Plan::Off("no .txt or .md files in data/".into());
+        if !ram_only {
+            // Every document was removed: drop the saved copies too.
+            let _ = forget(system_dir);
+        }
+        return Plan::Off("no .txt, .md or .pdf files in data/".into());
     }
     if ram_gb < MIN_RAM_GB {
         return Plan::Off(format!("needs 8 GB RAM, this PC has {ram_gb:.0} GB"));
@@ -232,7 +238,7 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64) -> Plan {
         Ok(m) => m,
         Err(e) => return Plan::Off(e),
     };
-    if !index_path(system_dir).exists() && !ask_consent() {
+    if !ram_only && !index_path(system_dir).exists() && !ask_consent() {
         return Plan::Off("not allowed this launch; you'll be asked again next time".into());
     }
     Plan::On { model, files }
@@ -416,14 +422,46 @@ pub struct Rag {
     pub server: Server,
     pub model: EmbedModel,
     pub index: Index,
+    root: PathBuf,
+    system_dir: PathBuf,
+    persist: bool, // false with --ram-index: the index lives in memory only
 }
 
-/// Brings the saved index up to date with data/ (only changed files are re-embedded).
-pub fn update(system_dir: &Path, root: &Path, model: &EmbedModel, files: Vec<FileEntry>, server: &Server) -> Result<Index, String> {
-    let old = load(system_dir).filter(|i| i.matches(model)).unwrap_or_else(|| Index::new(model));
+/// A file's text as (page, text): one entry with page 0 for .txt / .md, one per page for PDFs.
+/// Err is the reason the file is skipped.
+fn read_text(path: &Path) -> Result<Vec<(u32, String)>, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        // shortcut: non-UTF-8 text (e.g. Windows-1252) is read lossily, not skipped.
+        return Ok(vec![(0, String::from_utf8_lossy(&bytes).into_owned())]);
+    }
+    let pages = pdf_pages(bytes)?;
+    if pages.iter().all(|p| p.trim().is_empty()) {
+        return Err("no text in this PDF (a scan? facts can't read images)".into());
+    }
+    Ok(pages.into_iter().zip(1..).map(|(t, n)| (n, t)).filter(|(_, t)| !t.trim().is_empty()).collect())
+}
+
+/// PDF text per page. Runs on its own thread with a large stack so a broken or hostile PDF that
+/// makes the parser panic or recurse deeply skips that file instead of ending the launch.
+pub fn pdf_pages(bytes: Vec<u8>) -> Result<Vec<String>, String> {
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {})); // the reason is shown as a skip warning instead
+    let result = std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || pdf_extract::extract_text_from_mem_by_pages(&bytes).map_err(|e| e.to_string()))
+        .map_err(|e| e.to_string())
+        .and_then(|t| t.join().unwrap_or_else(|_| Err("the PDF reader crashed on this file".into())));
+    std::panic::set_hook(quiet);
+    result.map_err(|e| format!("could not read this PDF ({e})"))
+}
+
+/// Brings `old` up to date with data/ (only new and changed files are embedded).
+/// Returns None when nothing changed.
+fn update(root: &Path, model: &EmbedModel, files: Vec<FileEntry>, server: &Server, old: &Index) -> Result<Option<Index>, String> {
     let (keep, fresh) = diff(&old.files, &files);
     if fresh.is_empty() && keep.len() == old.files.len() {
-        return Ok(old);
+        return Ok(None);
     }
 
     let mut index = Index::new(model);
@@ -434,6 +472,7 @@ pub fn update(system_dir: &Path, root: &Path, model: &EmbedModel, files: Vec<Fil
                 index.chunks.push(Chunk { file: new_id as u32, ..chunk.clone() });
                 index.vectors.extend_from_slice(old.vector(c));
             }
+            index.skipped.extend(old.skipped.iter().filter(|s| s.0 as usize == old_id).map(|s| (new_id as u32, s.1.clone())));
         }
     }
 
@@ -443,19 +482,21 @@ pub fn update(system_dir: &Path, root: &Path, model: &EmbedModel, files: Vec<Fil
     let limit = model.ctx.saturating_sub(4); // room for the model's start/end tokens
     for &i in &fresh {
         let f = &files[i];
-        let path = data_dir(root).join(&f.path);
-        let text = match fs::read(&path) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-            Err(e) => {
-                println!("  [WARNING] Skipping data/{}: {e}", f.path);
+        let pages = match read_text(&data_dir(root).join(&f.path)) {
+            Ok(p) => p,
+            Err(why) => {
+                index.skipped.push((i as u32, why)); // listed at launch, retried when the file changes
                 continue;
             }
         };
-        let mut parts = vec![];
-        for (off, piece) in chunk_text(&text, target * CHARS_PER_TOKEN, target / 10 * CHARS_PER_TOKEN) {
-            fit_tokens(off, piece, limit, &mut |t| count_tokens(server, t), &mut parts)?;
+        // PDF pages are chunked one by one so every chunk knows its page.
+        for (page, text) in pages {
+            let mut parts = vec![];
+            for (off, piece) in chunk_text(&text, target * CHARS_PER_TOKEN, target / 10 * CHARS_PER_TOKEN) {
+                fit_tokens(off, piece, limit, &mut |t| count_tokens(server, t), &mut parts)?;
+            }
+            pending.extend(parts.into_iter().map(|(off, text)| Chunk { file: i as u32, page, offset: off as u32, text }));
         }
-        pending.extend(parts.into_iter().map(|(off, text)| Chunk { file: i as u32, offset: off as u32, text }));
     }
 
     let total = pending.len();
@@ -475,16 +516,52 @@ pub fn update(system_dir: &Path, root: &Path, model: &EmbedModel, files: Vec<Fil
         println!();
     }
     index.files = files;
-    if let Err(e) = save(system_dir, &index) {
-        println!("  [WARNING] Could not save the RAG index ({e}); it will be rebuilt next launch.");
-    }
-    Ok(index)
+    Ok(Some(index))
 }
 
 impl Rag {
+    /// Loads the saved index (unless `persist` is false: --ram-index), brings it up to date with
+    /// data/ and saves it if anything changed. On failure the embedding server is stopped.
+    pub fn open(root: &Path, system_dir: &Path, model: EmbedModel, files: Vec<FileEntry>, server: Server, persist: bool) -> Result<Rag, String> {
+        let index = persist.then(|| load(system_dir)).flatten().filter(|i| i.matches(&model)).unwrap_or_else(|| Index::new(&model));
+        let mut rag = Rag { server, model, index, root: root.into(), system_dir: system_dir.into(), persist };
+        match rag.refresh(files) {
+            Ok(_) => Ok(rag),
+            Err(e) => {
+                let _ = rag.server.child.kill();
+                Err(e)
+            }
+        }
+    }
+
+    /// `/reindex` (and launch): embeds new and changed files from `files`. Returns whether anything
+    /// changed. On failure the previous index stays in use.
+    fn refresh(&mut self, files: Vec<FileEntry>) -> Result<bool, String> {
+        let Some(index) = update(&self.root, &self.model, files, &self.server, &self.index)? else { return Ok(false) };
+        self.index = index;
+        if self.persist {
+            // An emptied data/ deletes the saved copy, same rule as at launch.
+            let saved = if self.index.files.is_empty() { forget(&self.system_dir).map(drop) } else { save(&self.system_dir, &self.index) };
+            if let Err(e) = saved {
+                println!("  [WARNING] Could not save the RAG index ({e}); it will be rebuilt next launch.");
+            }
+        }
+        Ok(true)
+    }
+
+    /// `/reindex`: rescans data/ without restarting.
+    pub fn reindex(&mut self) -> Result<bool, String> {
+        self.refresh(scan(&data_dir(&self.root)))
+    }
+
     pub fn status(&self) -> String {
         let files = self.index.chunks.iter().map(|c| c.file).collect::<std::collections::HashSet<_>>().len();
-        format!("RAG index: {} chunks from {files} files (stored on this drive)", self.index.chunks.len())
+        let place = if self.persist { "stored on this drive" } else { "in memory only, not saved" };
+        let mut s = format!("RAG index: {} chunks from {files} files ({place})", self.index.chunks.len());
+        for (f, why) in &self.index.skipped {
+            s.push_str(&format!("\n  [WARNING] Skipped data/{}: {why}", self.index.files[*f as usize].path));
+        }
+        s
     }
 
     /// Best chunks for a question: (chunk index, score).
@@ -502,13 +579,21 @@ impl Rag {
         &self.index.files[self.index.chunks[chunk].file as usize].path
     }
 
+    /// How a chunk is named in tags and citations: `notes.md`, or `report.pdf p.4`.
+    pub fn label(&self, chunk: usize) -> String {
+        match self.index.chunks[chunk].page {
+            0 => self.file_of(chunk).to_string(),
+            p => format!("{} p.{p}", self.file_of(chunk)),
+        }
+    }
+
     /// The user message for this turn: tagged excerpts, then the question.
     pub fn prompt(&self, question: &str, hits: &[(usize, f32)]) -> String {
         let mut s = String::from(
             "Answer the question using the excerpts from the user's documents below. Cite the excerpts you use by their tags, like [1], at the end of each sentence that uses them. If the excerpts don't contain the answer, say so, then answer from general knowledge.\n\n",
         );
         for (n, &(c, _)) in hits.iter().enumerate() {
-            s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, self.file_of(c), self.index.chunks[c].text));
+            s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, self.label(c), self.index.chunks[c].text));
         }
         s.push_str(&format!("Question: {question}"));
         s
@@ -604,6 +689,63 @@ mod tests {
         let back: Index = bincode::deserialize(&bincode::serialize(&i).unwrap()).unwrap();
         assert!(back.matches(&m) && back.vector(0) == [0.5, 0.5]);
         assert!(!back.matches(&EmbedModel { bytes: 10, ..m }));
+    }
+
+    /// A minimal valid PDF with one page per entry (Helvetica text; an empty entry = a page with no
+    /// text, like a scan).
+    fn make_pdf(pages: &[&str]) -> Vec<u8> {
+        let n = pages.len();
+        let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+        ];
+        for (i, text) in pages.iter().enumerate() {
+            let stream = if text.is_empty() { String::new() } else { format!("BT /F1 12 Tf 72 720 Td ({text}) Tj ET") };
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                5 + 2 * i
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = vec![];
+        for (i, o) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend(format!("{} 0 obj\n{o}\nendobj\n", i + 1).bytes());
+        }
+        let xref = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).bytes());
+        for off in offsets {
+            out.extend(format!("{off:010} 00000 n \n").bytes());
+        }
+        out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).bytes());
+        out
+    }
+
+    #[test]
+    fn pdf_text_keeps_page_numbers() {
+        let dir = std::env::temp_dir().join(format!("facts-pdf-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("Report.PDF");
+        fs::write(&pdf, make_pdf(&["Zephyr starts in March.", "", "The budget is 42 krone."])).unwrap();
+        let pages = read_text(&pdf).unwrap();
+        assert_eq!(pages.iter().map(|p| p.0).collect::<Vec<_>>(), vec![1, 3], "empty page 2 dropped");
+        assert!(pages[0].1.contains("Zephyr starts in March"), "{:?}", pages[0].1);
+        assert!(pages[1].1.contains("42 krone"));
+
+        fs::write(&pdf, make_pdf(&["", ""])).unwrap();
+        assert!(read_text(&pdf).unwrap_err().contains("no text"));
+        fs::write(&pdf, b"%PDF-1.4 this is not really a pdf").unwrap();
+        assert!(read_text(&pdf).unwrap_err().contains("could not read"));
+
+        let txt = dir.join("a.txt");
+        fs::write(&txt, "plain").unwrap();
+        assert_eq!(read_text(&txt).unwrap(), vec![(0, "plain".to_string())]);
+        let found: Vec<String> = scan(&dir).into_iter().map(|f| f.path).collect();
+        assert_eq!(found, vec!["Report.PDF", "a.txt"]);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -20,4 +20,4 @@ if [ ! -x "$SYSTEM_DIR/facts-macos" ]; then
     read -p "  Press Enter to exit..."
     exit 1
 fi
-"$SYSTEM_DIR/facts-macos"
+"$SYSTEM_DIR/facts-macos" "$@"

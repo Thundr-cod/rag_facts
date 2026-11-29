@@ -9,8 +9,8 @@
   QUICK FIXES FIRST:
     1. Download the latest launcher from:
        https://github.com/WEAREOSE/facts
-       Replace WindowsLaunch.bat on the drive with the new one.
-       This fixes most issues.
+       Replace WindowsLaunch.bat and .system\facts-windows.exe
+       on the drive with the new ones. This fixes most issues.
 
     2. Need help? Use our LLM Engineer at:
        https://opensourceeverything.io
@@ -23,35 +23,50 @@
   HOW THE LAUNCHER WORKS (so you can debug it)
 ================================================================
 
-  facts. on Windows uses a native llama.cpp build with Vulkan.
+  WindowsLaunch.bat only does three small things: it closes an
+  AI engine left running by a crashed session, removes the
+  "downloaded from the internet" mark from the .system folder,
+  and starts .system\facts-windows.exe. That program does the
+  rest: it wipes chat history, picks the best model for this
+  PC, starts the AI engine (llama-server, a native llama.cpp
+  build with Vulkan) and runs the chat.
+
   GPU acceleration works on NVIDIA, AMD, and Intel (including
-  integrated graphics). On the very first launch, the launcher
-  runs a one-time smart benchmark (GPU vs CPU) and picks
-  whichever is faster on YOUR hardware. The benchmark takes
-  roughly 30 to 90 seconds and can look like the window froze.
-  It did not freeze. Let it finish. It only happens once.
+  integrated graphics). The first launch on a new PC tests each
+  model on GPU and CPU and keeps whichever is faster on YOUR
+  hardware. That takes roughly 30 to 90 seconds per model and
+  can look like the window froze. It did not freeze. Let it
+  finish. It only happens once per PC.
 
   When you launch, you'll see the OSE logo (ASCII art) followed
-  by:
+  by a line like:
 
-      INITIALIZING QWEN AI [WINDOWS]...
+      facts. 0.0.4 [windows]
 
   If the logo doesn't show up, that's cosmetic. The launcher
   still works fine without it.
 
+  The engine only listens on this computer (127.0.0.1), with a
+  new random access key each launch. Nothing goes online.
+
   Files involved:
-    WindowsLaunch.bat                       -- the launcher
-    .system\windows\llama-cli.exe           -- AI engine
+    WindowsLaunch.bat                       -- starts the launcher
+    .system\facts-windows.exe               -- the launcher itself
+    .system\windows\llama-server.exe        -- AI engine
     .system\windows\llama-bench.exe         -- benchmark tool
     .system\windows\ggml-vulkan.dll         -- Vulkan backend
     .system\windows\ggml-cpu-*.dll          -- CPU optimizations
-    .system\windows\bench-decide.ps1        -- bench helper
-    .system\windows\pick-model.ps1          -- picks model + GPU/CPU
-    .system\*.gguf                          -- model files (any model)
+    .system\*.gguf                          -- chat models (any model)
+    .system\embed\*.gguf                    -- embedding model, for
+                                               asking your documents
+    data\                                   -- your documents (see
+                                               ISSUE 16)
 
-  Cache file (hidden, in .system\):
+  Saved files (hidden, in .system\):
     .model-choice-<PC name>.txt  -- the model and GPU/CPU picked
                                     for this computer
+    rag\index.bin                -- searchable copy of data\, only
+                                    if you said yes (see ISSUE 16)
 
   If the launcher's pick seems wrong (e.g., your card is fast but
   the launcher chose CPU), delete that file and the launcher will
@@ -67,10 +82,10 @@
     16 GB machines, 32K on 32 GB and up. (The README mentions
     the model supports up to about 262K. That's the model's
     maximum, not the session default.)
-  - Picks the Q8 model on 16 GB+ machines, Q4 otherwise.
-  - Thinking mode is OFF by default so you get instant
-    answers. If you want to enable it, see READ_ME_FIRST.txt
-    under ADVANCED TWEAKS.
+  - Picks the biggest model that fits your memory (RAM plus
+    NVIDIA graphics memory) and runs at 5+ tokens/sec. With the
+    standard models that is Q8 on 16 GB+ machines, Q4 otherwise.
+  - Thinking mode is OFF so you get instant answers.
   - Zero-log: chat history is wiped at every launch AND at
     exit. You'll see:
 
@@ -86,11 +101,15 @@
 
   This is the most common issue. It is completely normal.
 
-  CAUSE: Windows SmartScreen flags llama-cli.exe as an
-  "unrecognized app" because it is an open-source binary
-  that is not signed with a Microsoft certificate. This is
-  NOT malware. llama.cpp is a widely used, MIT-licensed,
-  open-source project trusted by millions of developers.
+  CAUSE: Windows SmartScreen flags facts-windows.exe or
+  llama-server.exe as an "unrecognized app" because they are
+  open-source programs that are not signed with a Microsoft
+  certificate. This is NOT malware. Both are built in public
+  from open source code (facts-windows.exe on GitHub, with
+  SHA-256 checksums published for every release; llama.cpp is
+  a widely used, MIT-licensed project). WindowsLaunch.bat
+  removes the "downloaded from the internet" mark from the
+  .system folder, so on most PCs this warning never appears.
 
   FIX:
 
@@ -121,18 +140,25 @@
 ================================================================
 
   CAUSE: Some antivirus programs (Norton, McAfee, Avast,
-  Bitdefender, etc.) may flag llama-cli.exe as suspicious
-  because it is an unsigned binary that runs from a USB drive.
+  Bitdefender, etc.) may flag facts-windows.exe or
+  llama-server.exe as suspicious because they are unsigned
+  programs that run from a USB drive.
 
   If the engine was quarantined, the launcher will tell you:
 
-      [ERROR] llama-cli.exe not found in .system\windows\
+      [ERROR] The AI engine (llama-server) is missing from
+      ...\.system\windows. Your antivirus may have removed it
+
+  If the launcher itself was quarantined, WindowsLaunch.bat
+  says:
+
+      [ERROR] .system\facts-windows.exe is missing.
 
   FIX:
 
     1. Open your antivirus software.
     2. Find the quarantine or blocked files section.
-    3. Restore llama-cli.exe and add it to your exceptions
+    3. Restore the file and add it to your exceptions
        or allowed list.
     4. Also add the entire flash drive (e.g., D:\.system\)
        to the antivirus exclusion list.
@@ -142,7 +168,8 @@
 
     1. Open Windows Security > Virus & threat protection.
     2. Click "Protection history."
-    3. Find the blocked item (llama-cli.exe).
+    3. Find the blocked item (facts-windows.exe or
+       llama-server.exe).
     4. Click it and select the option to allow it.
 
   OR add an exclusion:
@@ -167,7 +194,11 @@
 
   If no model can be found you will see:
 
-      [ERROR] No models found in .system folder!
+      [ERROR] No .gguf model files found in the .system folder.
+
+  If the model starts loading and then fails you will see:
+
+      [ERROR] The AI engine stopped while loading the model
 
   CAUSE A -- Files are missing:
 
@@ -176,33 +207,30 @@
        hidden files and folders.
     3. You should see a folder called .system.
     4. Inside .system you should see:
+       - facts-windows.exe
        - Qwen3.5-4B-abliterated.Q8_0.gguf
        - Qwen3.5-4B-abliterated.Q4_K_M.gguf
        - a windows\ subfolder
+       - an embed\ subfolder (for asking your documents)
     5. Inside .system\windows\ you should see:
-       - llama-cli.exe
+       - llama-server.exe
        - llama-bench.exe
        - llama.dll
        - ggml.dll
        - ggml-vulkan.dll
        - several ggml-cpu-*.dll files
-       - bench-decide.ps1
-       - pick-model.ps1
-       - vcruntime140.dll, vcruntime140_1.dll, and
-         msvcp140.dll (Microsoft runtime files)
 
     If files are missing, the drive may be corrupted.
     Contact us for a replacement (see bottom).
 
-    NOTE: If only ONE model file is missing, the launcher
-    falls back to the other one automatically. You'll see:
-
-      NOTE: Preferred model not found. Checking for backup...
+    NOTE: The launcher uses whichever .gguf models it finds.
+    If one model file is missing it simply uses the other.
 
   CAUSE B -- Antivirus deleted the file:
 
-    Your antivirus may have silently removed llama-cli.exe.
-    Check your antivirus quarantine (see Issue 2 above).
+    Your antivirus may have silently removed llama-server.exe
+    or facts-windows.exe. Check your antivirus quarantine (see
+    Issue 2 above).
 
   CAUSE C -- File path too long:
 
@@ -246,14 +274,15 @@
 
   FIRST LAUNCH "FREEZE":
 
-  On the very first launch, the launcher benchmarks your GPU
-  against your CPU to pick the faster one. You'll see a line
-  like:
+  On the first launch on a new PC, the launcher benchmarks
+  each model on your GPU and your CPU to pick the best one.
+  You'll see lines like:
 
-      [benchmarking GPU vs CPU, ~30 seconds, one-time]...
+      [First launch on a new PC benchmarks each model, ~30-90 sec each. It is not frozen.]
+      Testing Qwen3.5-4B-abliterated.Q8_0.gguf (4.2 GB)...
 
-  On slower machines this can take up to about 90 seconds,
-  and the window may look stuck while it runs. It is NOT
+  Each model can take up to about 90 seconds, and the window
+  may look stuck while it runs. It is NOT
   stuck. Do not close the window. This only happens once;
   the result is cached and every later launch is fast.
 
@@ -264,7 +293,7 @@
   cards (RTX 3050 Laptop 4GB, GTX 1650 Mobile, etc.) that
   would fail with a Vulkan ErrorOutOfDeviceMemory message.
 
-  The v1.5 launcher does not do that. It uses automatic GPU
+  The current launcher does not do that. It uses automatic GPU
   offload that only puts as much of the model on the GPU as
   your VRAM can actually hold, so low-VRAM cards work without
   crashing.
@@ -273,10 +302,11 @@
   launcher is out of date. Update it:
 
     1. Go to https://github.com/WEAREOSE/facts
-    2. Click "WindowsLaunch.bat" -> click the download icon
-       (top-right) to save the file.
-    3. Drag the downloaded file onto the flash drive's root,
-       replacing the old one when asked.
+    2. Download the newest WindowsLaunch.bat and
+       facts-windows.exe (from the Releases page).
+    3. Copy WindowsLaunch.bat onto the flash drive's root and
+       facts-windows.exe into its .system folder, replacing
+       the old ones when asked.
     4. Eject the drive and re-plug it.
     5. Double-click WindowsLaunch.bat -- should now load.
 
@@ -309,9 +339,10 @@
 
   IF THE BENCHMARK FAILS:
   Sometimes the benchmark can't finish (antivirus stalling
-  it is the usual culprit). You'll see:
+  it is the usual culprit). The launcher then runs the
+  smallest model on CPU for this session and shows:
 
-      Benchmark inconclusive this launch. Using CPU for now; will re-test next launch.
+      Device: CPU [not benchmarked this launch]
 
   This is NOT cached. Nothing to delete. Just relaunch (after
   adding an antivirus exclusion, see Issue 2) and it will
@@ -328,7 +359,7 @@
     is using most of its RAM, performance will suffer badly.
     The launcher warns you at launch if free RAM is low:
 
-      [WARNING] Low available RAM. Close other apps for best performance.
+      [WARNING] Low available RAM. Close browsers and other heavy apps for best performance.
 
     HOW TO CHECK YOUR RAM:
     1. Press Ctrl+Shift+Esc to open Task Manager.
@@ -384,18 +415,21 @@
     machines, 32K on 32 GB and up), so this is rare, but it
     can still happen with lots of other apps open.
 
-    FIX: Close the window. Relaunch WindowsLaunch.bat. The
-    launch wipe clears everything and starts fresh.
+    FIX: Type /clear and press Enter to start a fresh
+    conversation, or close the window and relaunch
+    WindowsLaunch.bat. The launch wipe clears everything.
 
   CAUSE B -- Ghost process:
 
-    A previous llama-cli.exe process may still be running.
+    A previous llama-server.exe process may still be running.
     (The launcher kills leftover processes at startup, but a
     stuck one can survive.)
 
     FIX:
     1. Press Ctrl+Shift+Esc to open Task Manager.
-    2. Look for "llama-cli" or "llama-cli.exe" in the list.
+    2. Look for "llama-server" or "llama-server.exe" in the
+       list (there may be two: one for chat, one for your
+       documents).
     3. Select it and click "End task."
     4. Relaunch WindowsLaunch.bat.
 
@@ -411,8 +445,8 @@
   ISSUE 9: "This app can't run on your PC" error
 ================================================================
 
-  CAUSE: The llama-cli.exe binary may be incompatible with
-  your system architecture.
+  CAUSE: facts-windows.exe and llama-server.exe are built for
+  64-bit Windows on Intel/AMD processors (x64).
 
   CHECK: Make sure you are running 64-bit Windows:
     1. Open Settings > System > About.
@@ -431,17 +465,13 @@
   conversations.
 
   FIX:
-    1. Close the window or press Ctrl+C.
-    2. Relaunch WindowsLaunch.bat.
-    3. The launch wipe clears all context. The AI starts
-       fresh with zero memory of the previous conversation.
-    4. Rephrase your question.
+    1. Type /clear and press Enter. The AI starts fresh with
+       zero memory of the previous conversation. (Or close
+       the window and relaunch WindowsLaunch.bat.)
+    2. Rephrase your question.
 
-  RELATED: The AI answers instantly by default because
-  thinking mode is turned off. If you want deeper, slower
-  reasoning for math, code, or logic puzzles, you can turn
-  thinking mode on. See READ_ME_FIRST.txt on the drive under
-  ADVANCED TWEAKS for how.
+  RELATED: The AI answers instantly because thinking mode is
+  turned off.
 
 
 ================================================================
@@ -536,8 +566,8 @@
   VCRUNTIME140_1.dll. Windows reports them one at a time,
   but one install fixes all three.
 
-  Newer drives include these files in .system\windows\ and
-  never show this error.
+  The launcher itself (facts-windows.exe) has these built in
+  and never needs them; the AI engine (llama-server.exe) may.
 
   FIX: Install Microsoft's official VC++ Redistributable:
     1. Go to:
@@ -545,6 +575,101 @@
     2. Download the X64 installer (vc_redist.x64.exe).
     3. Run it, then relaunch WindowsLaunch.bat.
 
+
+================================================================
+  ISSUE 16: Asking your documents (data folder, RAG)
+================================================================
+
+  HOW IT WORKS:
+  Put .txt, .md or .pdf files in the data folder on the drive
+  (subfolders are fine). At launch, facts. reads them and, for
+  each question, hands the best-matching passages to the AI.
+  Answers name the files they used:
+
+      Sources: [1] report.pdf p.4, [2] notes.md
+
+  Before it saves anything the first time, it asks:
+
+      facts. will save searchable copies of the files in data/
+      on this drive. ... Type yes to continue
+
+  Answer yes to save a searchable copy (.system\rag\index.bin)
+  so later launches start fast. Anything else gives plain chat
+  for this launch and saves nothing. Your questions and the
+  answers are never saved either way.
+
+  COMMANDS IN THE CHAT:
+    /sources     the passages used for the last answer (file,
+                 page, match score, first words)
+    /reindex     re-read the data folder without restarting
+                 (after you add, edit or delete files)
+    /rag off     stop using your documents for this session
+    /rag on      start using them again
+    /clear       start a new conversation
+    /exit        quit
+
+  "RAG: off (...)" AT LAUNCH -- the reason is in brackets:
+
+    no .txt, .md or .pdf files in data/
+      Put your documents in the data folder at the top of the
+      drive (facts. creates it), then relaunch.
+
+    needs 8 GB RAM, this PC has ... GB
+      Asking documents runs a second, small AI next to the
+      chat model and needs 8 GB RAM. Plain chat still works.
+
+    no embedding model in .system\embed
+      The small search model is missing. Put
+      bge-small-en-v1.5-f16.gguf in .system\embed (your
+      antivirus may have removed it, see the issues above).
+
+    not allowed this launch; you'll be asked again next time
+      You didn't type yes at the question above. Type yes on
+      the next launch, or use --ram-index (below).
+
+    could not start the embedding engine / indexing failed
+      Usually antivirus or not enough free memory. Close other
+      apps and relaunch. If it keeps happening, run
+      .system\facts-windows.exe --forget and relaunch so
+      the index is rebuilt from scratch.
+
+  "[WARNING] Skipped data/... : no text in this PDF":
+    The PDF is a scan or a photo: it holds pictures of pages,
+    not text, and facts. can't read images. Save the document
+    as a text PDF (or .txt) and put that in data instead. A PDF
+    that is damaged or password-protected shows
+    "could not read this PDF". Skipped files are listed at
+    every launch until you change or remove them.
+
+  "(No matching documents in data/. Answering from general
+  knowledge.)":
+    Nothing in your documents was close enough to the
+    question. Ask with words that appear in the document, or
+    check with /sources what was found last time. Very short
+    questions match less well than full sentences.
+
+  THE ANSWER IGNORES A FILE I JUST ADDED:
+    New files are read at launch. Type /reindex to read them
+    without restarting.
+
+  DELETING THE SAVED COPY:
+    Open a Command Prompt at the top of the drive (ISSUE 4,
+    steps 1-4), then run:  .system\facts-windows.exe --forget
+    It deletes .system\rag (your files in data are not
+    touched). Emptying the data folder also deletes it at the
+    next launch.
+
+  SAVE NOTHING AT ALL (--ram-index):
+    Start the launcher with --ram-index: in a Command Prompt at
+    the top of the drive (ISSUE 4, steps 1-4) type
+    WindowsLaunch.bat --ram-index
+    The search index is then built in memory each launch and
+    never written to the drive (slower start, nothing to ask).
+    The launch line says "(in memory only, not saved)".
+
+  PRIVACY NOTE: anyone holding the drive can open the data
+  folder and the saved index. Don't keep documents on the
+  drive that you wouldn't want someone who finds it to read.
 
 ================================================================
   HOW TO CHECK IF RAM IS THE PROBLEM
@@ -562,9 +687,11 @@
 
   IF YOU HAVE 8 GB TOTAL:
     - Close ALL other apps before launching
-    - The launcher will show "Efficiency Mode [Q4]" and load
-      the smaller model automatically
+    - The launcher picks the smaller model automatically
+      (the "Loading:" line shows which, e.g. Q4_K_M)
     - Performance will be usable but not fast
+    - Asking your documents needs 8 GB; on machines that
+      report less, the launcher runs plain chat and says so
 
   IF YOU HAVE 4 GB OR LESS:
     - facts. will not run on your machine
@@ -572,8 +699,8 @@
       or get a "not enough memory" error
 
   IF YOU HAVE 16 GB OR MORE:
-    - The launcher will show "High Performance [Q8]" and
-      load the high-quality model automatically
+    - The launcher loads the high-quality model (Q8)
+      automatically
     - You also get a bigger context window (16K, or 32K on
       32 GB and up)
     - You can keep other apps open

@@ -9,7 +9,8 @@
   QUICK FIXES FIRST:
     1. Download the latest launcher from:
        https://github.com/WEAREOSE/facts
-       Replace LinuxLaunch.sh on the drive with the new one.
+       Replace LinuxLaunch.sh and .system/facts-linux on the
+       drive with the new ones.
 
     2. Need help? Use our LLM Engineer at:
        https://opensourceeverything.io
@@ -27,45 +28,67 @@
     - Or open a terminal and run: bash LinuxLaunch.sh
       Same launcher, just for terminal folks.
 
-  facts. on Linux uses a native llama.cpp build with Vulkan,
-  which means GPU acceleration works on ANY modern GPU vendor:
-  NVIDIA, AMD, and Intel (including integrated graphics).
+  LinuxLaunch.sh only stops an AI engine left running by a
+  crashed session, makes the programs runnable, and starts
+  .system/facts-linux. That program does the rest: it wipes
+  chat history, picks the best model for this PC, starts the
+  AI engine (llama-server, a native llama.cpp build with
+  Vulkan) and runs the chat. The engine only listens on this
+  computer (127.0.0.1) with a new random access key each
+  launch. Nothing goes online.
+
+  GPU acceleration works on ANY modern GPU vendor: NVIDIA, AMD,
+  and Intel (including integrated graphics).
 
   Files involved:
     Launch facts (Linux)            -- double-click launcher
     LinuxLaunch.sh                  -- terminal launcher script
-    .system/linux/llama-cli         -- the native AI engine
+    .system/facts-linux             -- the launcher program
+    .system/linux/llama-server      -- the native AI engine
+    .system/linux/llama-bench       -- benchmark tool
     .system/linux/libggml-vulkan.so -- Vulkan GPU backend
     .system/linux/lib*.so           -- supporting libraries
-    .system/Qwen3.5-4B-abliterated.Q8_0.gguf   -- main model (4.5GB)
-    .system/Qwen3.5-4B-abliterated.Q4_K_M.gguf -- light model (2.7GB)
+    .system/*.gguf                  -- chat models (any model)
+    .system/embed/*.gguf            -- embedding model, for
+                                       asking your documents
+    data/                           -- your documents (ISSUE 10)
 
-  The launcher picks the model for you: machines with 16GB+ RAM
-  get the Q8 model, everything else gets the Q4 model. It also
-  sizes the context window to your RAM automatically: 8K by
-  default, 16K on 16GB machines, 32K on 32GB+. (The README
-  mentions the model supports up to ~262K. That is the model's
-  maximum, not the session default.)
+  The launcher picks the model for you: it keeps the models
+  that fit your memory (RAM plus NVIDIA graphics memory) and
+  runs the biggest one that does 5+ tokens/sec. With the
+  standard models that is Q8 on 16GB+ machines, Q4 otherwise.
+  It also sizes the context window to your RAM automatically:
+  8K by default, 16K on 16GB machines, 32K on 32GB+. (The
+  README mentions the model supports up to ~262K. That is the
+  model's maximum, not the session default.)
 
-  On FIRST launch, the launcher runs a one-time GPU vs CPU
-  benchmark and picks whichever is faster on YOUR hardware.
-  You'll see:
+  On the FIRST launch on a new PC, the launcher tests each
+  model on GPU and CPU and keeps whichever is faster on YOUR
+  hardware. You'll see:
 
-    GPU: benchmarking GPU vs CPU (one-time, ~30 seconds)...
+    [First launch on a new PC benchmarks each model, ~30-90 sec each. It is not frozen.]
+    Testing Qwen3.5-4B-abliterated.Q8_0.gguf (4.2 GB)...
 
-  It can take anywhere from 30 to 90 seconds and may LOOK
-  frozen while it runs. It is not frozen. Let it finish. The
-  decision is cached so future launches skip the benchmark
-  and start immediately.
+  Each model can take 30 to 90 seconds and may LOOK frozen
+  while it runs. It is not frozen. Let it finish. The decision
+  is cached so future launches skip the benchmark and start
+  immediately. Every launch shows what was picked:
 
-  Cache files (hidden, inside .system/):
-    .gpu_verified  -- saved if your GPU beat your CPU
-    .cpu_mode      -- saved if your CPU beat your GPU
+    Device: GPU [94.52 tokens/sec]     (or Device: CPU ...)
 
-  A FAILED benchmark saves nothing: the launcher uses CPU for
-  that session only and re-tests on the next launch. If you
-  ever change GPU drivers or upgrade hardware, delete whichever
-  cache file exists and the launcher will re-bench next launch.
+  Saved files (hidden, inside .system/):
+    .model-choice-<PC name>.txt  -- the model and GPU/CPU
+                                    picked for this computer
+    rag/index.bin                -- searchable copy of data/,
+                                    only if you said yes
+                                    (see ISSUE 10)
+
+  A FAILED benchmark saves nothing: the launcher uses the
+  smallest model on CPU for that session only ("Device: CPU
+  [not benchmarked this launch]") and re-tests on the next
+  launch. If you change GPU drivers or upgrade hardware, delete
+  .model-choice-<PC name>.txt and the launcher re-tests. It also
+  re-tests by itself when you add or remove a model.
 
   A few more things that are normal:
     - An OSE logo (ASCII art) prints at the top on launch. If
@@ -74,9 +97,9 @@
       chat history was wiped. This happens at every launch AND
       at exit. Exiting also clears the screen and scrollback,
       so nothing you typed sticks around.
-    - Thinking mode is OFF by default (instant answers). If you
-      want to turn it on, see READ_ME_FIRST.txt on the drive,
-      under ADVANCED TWEAKS.
+    - Thinking mode is OFF (instant answers).
+    - In the chat, /clear starts a new conversation and /exit
+      quits (Ctrl+C quits too).
 
 
 ================================================================
@@ -95,8 +118,9 @@
 
        bash LinuxLaunch.sh
 
-    Bash invokes the script regardless of execute permission.
-    You don't need chmod for this approach.
+    Bash runs the script regardless of execute permission, and
+    the script makes .system/facts-linux and the engine
+    runnable itself. You don't need chmod for this approach.
 
   ALTERNATIVE FIX (one-time chmod, then double-clickable from
   some file managers):
@@ -104,6 +128,9 @@
     2. chmod +x "Launch facts (Linux)" LinuxLaunch.sh
     3. ./LinuxLaunch.sh
        (or double-click "Launch facts (Linux)")
+
+  If the drive is mounted with "noexec", nothing on it can run.
+  Remount it without noexec (see ISSUE 2, manual mount).
 
 
 ================================================================
@@ -131,33 +158,28 @@
 
 
 ================================================================
-  ISSUE 3: "cannot execute binary file: format error"
+  ISSUE 3: Missing files / "cannot execute binary file"
 ================================================================
 
-  CAUSE: An outdated launcher from before v1.5 tried to run the
-  wrong platform's binary on Linux. If you see this error, your
-  LinuxLaunch.sh is old.
+  If you see:
 
-  FIX:
-    1. Download the latest launcher from:
-       https://github.com/WEAREOSE/facts
-    2. Click "LinuxLaunch.sh" -> click the download icon
-       (top-right) to save it.
-    3. Drag the downloaded file onto your drive's root,
-       replacing the old one when asked.
-    4. Eject and re-plug the drive.
-    5. Run: bash LinuxLaunch.sh
+    [ERROR] .system/facts-linux is missing.
 
-  The current launcher uses .system/linux/llama-cli (a native
-  Linux binary that's already on your drive). There is nothing
-  else to download, the whole engine ships aboard.
+  your antivirus or a bad copy removed the launcher program.
+  Download it again (see QUICK FIXES) into the .system folder.
 
-  If instead you see:
+  If you see:
 
-    [ERROR] llama-cli not found in .system/linux/
+    [ERROR] The AI engine (llama-server) is missing from .../.system/linux
 
   the engine folder itself is missing or damaged. Reach out to
   us (see the bottom of this guide) and we'll make it right.
+
+  If you see "cannot execute binary file: format error", a file
+  for a different platform (for example the Mac launcher) was
+  copied in its place. facts-linux and the engine are built for
+  64-bit Intel/AMD (x86_64) Linux. ARM boards (Raspberry Pi
+  etc.) are not supported.
 
 
 ================================================================
@@ -165,25 +187,22 @@
 ================================================================
 
   CAUSE A -- Wrong CPU/GPU choice cached:
-    The launcher's first-launch benchmark might have made the
-    wrong decision (rare, but possible if your system was busy
+    The first-launch benchmark might have made the wrong
+    decision (rare, but possible if your system was busy
     during the bench).
 
-    To force a re-bench:
-       rm /media/$USER/facts/.system/.gpu_verified
-       rm /media/$USER/facts/.system/.cpu_mode
+    To force a re-test:
+       rm /media/$USER/facts/.system/.model-choice-*.txt
        bash /media/$USER/facts/LinuxLaunch.sh
 
-    Watch the output for a line like "Benchmark: GPU=12.4 t/s,
-    CPU=6.1 t/s" followed by which one wins. If the result
-    looks wrong, stop the launcher and ask the LLM Engineer
-    for help.
+    Watch the "Device:" line. If the result still looks wrong,
+    ask the LLM Engineer for help.
 
   CAUSE B -- Not enough RAM:
     Need at least 8GB total, 4GB free. If free RAM is low the
     launcher warns you:
 
-      [WARNING] Low available RAM. Close other apps for best performance.
+      [WARNING] Low available RAM. Close browsers and other heavy apps for best performance.
 
     Check with: free -h
     Close other apps if memory is tight.
@@ -201,63 +220,56 @@
 
 
 ================================================================
-  ISSUE 5: Force CPU mode, force GPU mode, or re-test
+  ISSUE 5: GPU or CPU -- how the choice is made
 ================================================================
 
   THE LAUNCHER DECIDES AUTOMATICALLY:
-    On first launch, it benchmarks GPU vs CPU and picks
-    whichever is faster (with a 10% margin to avoid flapping).
+    On the first launch on a PC, it benchmarks each model on
+    GPU and CPU and picks whichever is faster (with a 10%
+    margin to avoid flapping). On older Intel iGPUs (UHD
+    6xx/7xx series), the GPU is often slower than a modern CPU
+    due to memory bandwidth limits, and the launcher correctly
+    picks CPU.
 
-  TO FORCE CPU MODE (skip GPU entirely):
-    Create the cache file manually:
-       echo "manual override" > /media/$USER/facts/.system/.cpu_mode
-
-  TO FORCE GPU MODE (skip the benchmark):
-    Create the verified marker:
-       echo "manual override" > /media/$USER/facts/.system/.gpu_verified
-
-    Note: only force GPU if you've confirmed it's actually
-    faster. On older Intel iGPUs (UHD 6xx/7xx series), the GPU
-    is often slower than a modern CPU due to memory bandwidth
-    limits, and the launcher correctly picks CPU.
+  There is no manual CPU/GPU switch in this version (the old
+  .cpu_mode and .gpu_verified files are no longer used and can
+  be deleted).
 
   TO RE-RUN THE BENCHMARK (e.g. after a driver update):
-    Delete BOTH cache files:
-       rm /media/$USER/facts/.system/.gpu_verified
-       rm /media/$USER/facts/.system/.cpu_mode
+       rm /media/$USER/facts/.system/.model-choice-*.txt
 
-    Then run the launcher again. It'll re-bench and rewrite
-    one of the cache files based on the new result.
+    Then run the launcher again. It re-tests and saves the new
+    result.
+
+  "EVERY MODEL IS TOO BIG" / "RUNS TOO SLOWLY" ERROR:
+    If no model fits this PC's memory, or none reaches 5
+    tokens/sec, the launcher stops instead of running
+    something unusable. Add a smaller model to .system (for
+    example a Q4_K_M of a 1-4B model).
 
 
 ================================================================
-  ISSUE 6: Benchmark looks frozen, hangs, or comes back
-           inconclusive
+  ISSUE 6: Benchmark looks frozen, hangs, or fails
 ================================================================
 
-  FIRST: the benchmark can take up to ~90 seconds and shows no
-  progress while it runs. That is normal, not a hang. Only read
-  on if it genuinely never finishes or reports a failure.
+  FIRST: each model's benchmark can take up to ~90 seconds and
+  shows no progress while it runs. That is normal, not a hang.
+  Only read on if it genuinely never finishes or reports a
+  failure.
 
   CAUSE A -- Buggy Vulkan driver:
     Some older Vulkan drivers crash or hang under benchmark
     load. This is unfortunately common on certain hardware.
 
-    The launcher guards each benchmark run with a timeout. If
-    the bench crashes or times out, you'll see:
-
-      Benchmark inconclusive this launch — using CPU for now, will re-test next launch.
-
-    That's the launcher protecting you from a hang. It runs on
-    CPU for that session and tries the benchmark again next
-    launch (a failed bench is never cached, so a one-off hiccup
-    can't lock your GPU off forever). If it fails every launch
-    and the retry annoys you, force CPU mode per ISSUE 5.
+    If the benchmark crashes, the launcher runs on CPU for that
+    session ("Device: CPU [not benchmarked this launch]") and
+    tries again next launch (a failed bench is never cached, so
+    a one-off hiccup can't lock your GPU off forever).
 
   CAUSE B -- Missing Vulkan runtime:
     Some minimal distros don't ship Vulkan ICDs by default.
     If your distro has no GPU vendor's Vulkan loader installed,
-    the bench will fail and CPU mode is used. That's still fine.
+    the GPU test fails and CPU mode is used. That's still fine.
 
   CAUSE C -- Conflicting Vulkan layers:
     Tools like RivaTuner / OBS / HudSight inject Vulkan layers
@@ -279,9 +291,14 @@
   on 32GB+), and very long conversations can fill it.
 
   FIX:
-    Close the terminal and re-run the launcher. The launcher
-    wipes all history on each launch -- start fresh. (It also
-    wipes on exit, so nothing lingers either way.)
+    Type /clear and press Enter to start a fresh conversation,
+    or close the terminal and re-run the launcher. The launcher
+    wipes all history on each launch and on exit, so nothing
+    lingers either way.
+
+  If an engine is left running after a crash, the launcher
+  stops it at the next launch. To stop it by hand:
+       pkill -x llama-server
 
 
 ================================================================
@@ -289,8 +306,10 @@
 ================================================================
 
   GLIBC REQUIREMENT (all distros):
-    The bundled engine needs glibc 2.32 or newer. Any mainstream
-    distro released from about 2021 onward is fine. Check with:
+    The launcher program (facts-linux) runs on any x86_64
+    distro. The bundled AI engine needs glibc 2.32 or newer.
+    Any mainstream distro released from about 2021 onward is
+    fine. Check with:
        ldd --version
 
   UBUNTU / DEBIAN / MINT / POP!_OS:
@@ -308,14 +327,15 @@
     Then unplug and re-plug the drive.
 
   NIXOS:
-    Native binaries may need patchelf if the dynamic linker
-    differs from /lib64/ld-linux-x86-64.so.2:
+    The engine may need patchelf if the dynamic linker differs
+    from /lib64/ld-linux-x86-64.so.2:
        nix-shell -p patchelf --run "patchelf --set-interpreter \
-         /lib64/ld-linux-x86-64.so.2 .system/linux/llama-cli"
-    Or just run the launcher inside a steam-run / FHS env.
+         /lib64/ld-linux-x86-64.so.2 .system/linux/llama-server"
+    (and the same for .system/linux/llama-bench). Or just run
+    the launcher inside a steam-run / FHS env.
 
   ALPINE / MUSL-BASED:
-    Not currently supported -- the bundled binary is glibc-only
+    Not currently supported -- the bundled engine is glibc-only
     (2.32+). Install a glibc compatibility layer (gcompat) or
     use a glibc-based distro.
 
@@ -328,11 +348,103 @@
   cached benchmark result from a previous launch might no
   longer be accurate.
 
-  FIX: Delete the cache and re-bench:
-    rm /media/$USER/facts/.system/.gpu_verified
-    rm /media/$USER/facts/.system/.cpu_mode
+  FIX: Delete the cache and re-test:
+    rm /media/$USER/facts/.system/.model-choice-*.txt
     bash /media/$USER/facts/LinuxLaunch.sh
 
+
+================================================================
+  ISSUE 10: Asking your documents (data folder, RAG)
+================================================================
+
+  HOW IT WORKS:
+  Put .txt, .md or .pdf files in the data folder on the drive
+  (subfolders are fine). At launch, facts. reads them and, for
+  each question, hands the best-matching passages to the AI.
+  Answers name the files they used:
+
+      Sources: [1] report.pdf p.4, [2] notes.md
+
+  Before it saves anything the first time, it asks:
+
+      facts. will save searchable copies of the files in data/
+      on this drive. ... Type yes to continue
+
+  Answer yes to save a searchable copy (.system/rag/index.bin)
+  so later launches start fast. Anything else gives plain chat
+  for this launch and saves nothing. Your questions and the
+  answers are never saved either way.
+
+  COMMANDS IN THE CHAT:
+    /sources     the passages used for the last answer (file,
+                 page, match score, first words)
+    /reindex     re-read the data folder without restarting
+                 (after you add, edit or delete files)
+    /rag off     stop using your documents for this session
+    /rag on      start using them again
+    /clear       start a new conversation
+    /exit        quit
+
+  "RAG: off (...)" AT LAUNCH -- the reason is in brackets:
+
+    no .txt, .md or .pdf files in data/
+      Put your documents in the data folder at the top of the
+      drive (facts. creates it), then relaunch.
+
+    needs 8 GB RAM, this PC has ... GB
+      Asking documents runs a second, small AI next to the
+      chat model and needs 8 GB RAM. Plain chat still works.
+
+    no embedding model in .system/embed
+      The small search model is missing. Put
+      bge-small-en-v1.5-f16.gguf in .system/embed (your
+      antivirus may have removed it, see the issues above).
+
+    not allowed this launch; you'll be asked again next time
+      You didn't type yes at the question above. Type yes on
+      the next launch, or use --ram-index (below).
+
+    could not start the embedding engine / indexing failed
+      Usually antivirus or not enough free memory. Close other
+      apps and relaunch. If it keeps happening, run
+      this in a terminal on the drive:  ./.system/facts-linux --forget and relaunch so
+      the index is rebuilt from scratch.
+
+  "[WARNING] Skipped data/... : no text in this PDF":
+    The PDF is a scan or a photo: it holds pictures of pages,
+    not text, and facts. can't read images. Save the document
+    as a text PDF (or .txt) and put that in data instead. A PDF
+    that is damaged or password-protected shows
+    "could not read this PDF". Skipped files are listed at
+    every launch until you change or remove them.
+
+  "(No matching documents in data/. Answering from general
+  knowledge.)":
+    Nothing in your documents was close enough to the
+    question. Ask with words that appear in the document, or
+    check with /sources what was found last time. Very short
+    questions match less well than full sentences.
+
+  THE ANSWER IGNORES A FILE I JUST ADDED:
+    New files are read at launch. Type /reindex to read them
+    without restarting.
+
+  DELETING THE SAVED COPY:
+    Run this in a terminal on the drive:  ./.system/facts-linux --forget
+    It deletes .system/rag (your files in data are not
+    touched). Emptying the data folder also deletes it at the
+    next launch.
+
+  SAVE NOTHING AT ALL (--ram-index):
+    Start the launcher with --ram-index, for example
+    bash LinuxLaunch.sh --ram-index
+    The search index is then built in memory each launch and
+    never written to the drive (slower start, nothing to ask).
+    The launch line says "(in memory only, not saved)".
+
+  PRIVACY NOTE: anyone holding the drive can open the data
+  folder and the saved index. Don't keep documents on the
+  drive that you wouldn't want someone who finds it to read.
 
 ================================================================
   STILL NOT WORKING?
