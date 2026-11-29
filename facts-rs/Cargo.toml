@@ -1,6 +1,6 @@
 [package]
 name = "facts"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2021"
 description = "Offline, zero-log AI launcher for the facts. flash drive"
 license = "MIT" # same as the launcher scripts (see README License)

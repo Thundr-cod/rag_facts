@@ -22,4 +22,5 @@ facts-rs/target/
 # User documents and the RAG index built from them (personal; never commit)
 data/
 .system/rag/
+.system/vault/
 .system/embed/*.gguf

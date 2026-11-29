@@ -3,8 +3,8 @@
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SYSTEM_DIR="$ROOT_DIR/.system"
 
-# Kill an engine left running by a crashed session.
-pkill -x llama-server 2>/dev/null
+# Kill an engine left running by a crashed session (only this drive's, matched by its path).
+pkill -f "^$SYSTEM_DIR/linux/llama-server" 2>/dev/null
 
 # exFAT drives often lose the executable bit.
 chmod +x "$SYSTEM_DIR/facts-linux" "$SYSTEM_DIR"/linux/llama-* 2>/dev/null

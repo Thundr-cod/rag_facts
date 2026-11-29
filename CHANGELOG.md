@@ -6,6 +6,26 @@ For setup help see [README.md](README.md).
 
 ---
 
+## facts 0.0.6 — Review fixes (unreleased)
+
+- **`--decrypt` can no longer lose a document.** Each file is written through a temp file and a rename, so an interrupted run (Ctrl+C, a full drive, the drive pulled out) never leaves half a document under its real name. Before, a re-run took that cut-off file for your own copy and deleted the good one with the vault, and a normal launch re-encrypted the cut-off file over it. Files already back from an earlier run are recognised and kept.
+- **Name clashes keep both files.** `--decrypt`: if `data/` already has a different file with the same name, the vaulted one comes back as `name (from vault).md`. Vaulting: the same document is just removed from `data/`; a newer one (an edit) replaces the vaulted copy; an older, different one is vaulted as `name (older copy).md` with a warning. (0.0.5 said "a newer file wins" but replaced on any clash.)
+- **No plain index left behind with encryption on.** If `--encrypt` can't encrypt the index, the unencrypted one is deleted (it is rebuilt at the next launch), and any leftover `index.bin` is removed whenever the vault opens, `--ram-index` launches included.
+- **`.system/vault/` is in `.gitignore`**, like `data/` and `.system/rag/`.
+- **The local API key is no longer on the engine's command line**, where any program on the PC can read it; it is passed in the environment (`LLAMA_API_KEY`).
+- **The model-pick file no longer names the computer:** `.system/.model-choice-<PC code>.txt`, a code made from the PC name. An old name-based file is renamed on that PC's next launch (no re-benchmark); files from PCs that never launch again keep their old names until deleted.
+- **New vault format: one passphrase check per launch instead of one per document.** Each vault has its own random age key (X25519), stored locked with the passphrase (scrypt 2^18) in the hidden `.system/vault/.key.age` plus an identical `.key-copy.age`; a missing or damaged copy is rewritten from the good one at unlock. Documents and the index are encrypted to the key, so encrypting, re-indexing, `--ram-index` and `--decrypt` no longer cost about a second per file. Still plain age: `age -d -i .key.age -o notes.md notes.md.age`. Vaults made by the 0.0.5 test build aren't read (0.0.5 was never released); turn them off with 0.0.5's `--decrypt` first.
+- **A damaged vault document no longer blocks `--decrypt`.** Every readable document comes back; the unreadable ones are listed and you choose: finish (they are kept, still encrypted, in `data/unreadable from vault/` with a copy of the locked key) or keep encryption on.
+- **A long chat no longer ends the program.** Before, once the conversation outgrew the model's memory (its context: 8K tokens on 8–15 GB PCs), the engine refused the next question and facts quit with "The AI engine stopped answering", wiping the chat. Now, when an answer brings the chat past 75% of the context, the model writes a short handoff of the conversation (goals, facts, names, numbers, decisions, open questions) and the chat goes on from it: `(Earlier messages were summarized. /clear starts fresh.)`. A question that still doesn't fit triggers the same handoff and one retry; if the handoff itself doesn't fit, the oldest exchanges after the opening are dropped first. A question too long even for an empty chat gets a warning, and the chat keeps running. The handoff lives in memory only, like the chat.
+- **A document that fails to read is retried, then tried again next launch.** A read or decrypt error is retried 3 times a second apart. If it still fails, the file is left out of the saved index with a warning (`Could not read ...; it will be tried again next launch.`) instead of being saved as "skipped" until it changes. Files that give no text (scans, broken PDFs) are still saved as skipped, as before.
+- **The model pick survives a new drive letter:** the cache stores the model's file name, not its full path (old caches still work).
+- **Nothing can hang a launch forever:** a benchmark is stopped after 5 minutes (counts as failed), and a PDF the reader can't finish in 60 s is skipped with a warning.
+- **Faster re-indexing with many files:** unchanged files' chunks are copied in one pass (was files × chunks).
+- **An embedding model whose header gives an input limit under 64 tokens** is skipped with a warning instead of crashing the launch.
+- **Ctrl+C at a hidden passphrase prompt** turns terminal echo back on (Mac/Linux), and is handled during `--encrypt` / `--decrypt` too.
+- **The launchers only stop this drive's engine** at start (matched by its path), not every llama-server on the PC.
+- **Docs:** `--ram-index` with encryption still moves new `data/` files into the vault (the only thing it writes).
+
 ## facts 0.0.5 — Optional encryption (M5, unreleased)
 
 - **Opt-in passphrase encryption** for your documents and the RAG index, off unless you choose it: answer `y` to `Protect your documents with a passphrase? [y/N]` after the first-use `yes`, or run `facts --encrypt`. The limits are shown first (forgotten passphrase = documents gone; flash wear-levelling may keep deleted plaintext; file names, models, engines and the model pick are not encrypted), and the passphrase is typed twice with no echo.

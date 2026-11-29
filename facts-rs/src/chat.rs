@@ -37,9 +37,12 @@ pub fn start_server(engine_dir: &Path, model: &Path, ctx: u32, ngl: &str, extra:
     let child = Command::new(exe)
         .arg("-m").arg(model)
         .args(["-c", &ctx.to_string(), "-ngl", ngl])
-        .args(["--host", "127.0.0.1", "--port", &port.to_string(), "--api-key", &key])
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["--no-webui", "--log-disable", "--jinja"])
         .args(extra)
+        // The key goes in the environment, not on the command line: any local program can read
+        // another's command line (Task Manager, ps), while its environment is far less exposed.
+        .env("LLAMA_API_KEY", &key)
         // Engine libraries sit next to the binary on Linux and Mac (Windows finds DLLs there already).
         .env("LD_LIBRARY_PATH", engine_dir)
         .env("DYLD_LIBRARY_PATH", engine_dir)
@@ -75,6 +78,33 @@ pub fn sse_content(line: &str) -> Option<String> {
     v["choices"][0]["delta"]["content"].as_str().map(str::to_owned)
 }
 
+/// Tokens the whole request used (prompt + answer), from the last streamed chunk.
+fn sse_used(line: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(line.strip_prefix("data: ")?).ok()?;
+    v["usage"]["total_tokens"].as_u64()
+}
+
+/// Why a chat request failed.
+#[derive(Debug, PartialEq)]
+enum Fail {
+    TooLong, // the conversation no longer fits the model's memory (context)
+    Other(String),
+}
+
+fn send(server: &Server, body: &Value) -> Result<ureq::Response, Fail> {
+    match ureq::post(&format!("{}/v1/chat/completions", server.base))
+        .set("Authorization", &format!("Bearer {}", server.key))
+        .send_json(body)
+    {
+        Ok(r) => Ok(r),
+        Err(ureq::Error::Status(code, r)) => {
+            let text = r.into_string().unwrap_or_default();
+            Err(if text.contains("exceed_context_size") { Fail::TooLong } else { Fail::Other(format!("status {code}: {text}")) })
+        }
+        Err(e) => Err(Fail::Other(e.to_string())),
+    }
+}
+
 /// POSTs JSON to the server with this launch's key and returns the JSON reply.
 pub fn post(server: &Server, path: &str, body: &Value) -> Result<Value, String> {
     ureq::post(&format!("{}{path}", server.base))
@@ -85,15 +115,14 @@ pub fn post(server: &Server, path: &str, body: &Value) -> Result<Value, String> 
         .map_err(|e| e.to_string())
 }
 
-fn ask(server: &Server, messages: &[Value]) -> Result<String, String> {
-    let resp = ureq::post(&format!("{}/v1/chat/completions", server.base))
-        .set("Authorization", &format!("Bearer {}", server.key))
-        .send_json(json!({ "messages": messages, "stream": true }))
-        .map_err(|e| e.to_string())?;
-    let mut answer = String::new();
+/// Streams one answer to the screen. Returns it and the tokens the request used, if reported.
+fn ask(server: &Server, messages: &[Value]) -> Result<(String, Option<u64>), Fail> {
+    let body = json!({ "messages": messages, "stream": true, "stream_options": { "include_usage": true } });
+    let resp = send(server, &body)?;
+    let (mut answer, mut used) = (String::new(), None);
     let mut out = io::stdout();
     for line in BufReader::new(resp.into_reader()).lines() {
-        let line = line.map_err(|e| e.to_string())?;
+        let line = line.map_err(|e| Fail::Other(e.to_string()))?;
         if line == "data: [DONE]" {
             break;
         }
@@ -102,9 +131,54 @@ fn ask(server: &Server, messages: &[Value]) -> Result<String, String> {
             let _ = out.flush();
             answer.push_str(&piece);
         }
+        used = sse_used(&line).or(used);
     }
     println!("\n");
-    Ok(answer)
+    Ok((answer, used))
+}
+
+/// Above this share of the model's memory, the conversation is handed off before the next turn
+/// (that turn's excerpts, question and answer need room too).
+const FULL_AT: f64 = 0.75;
+const HANDOFF: &str = "Write a handoff of our conversation so far, so it can continue in a fresh chat: what the user wants, the facts, names, numbers and decisions that matter, and open questions. Short plain notes, at most 250 words. Don't answer anything new.";
+
+/// The system message for a chat that continues from a handoff.
+fn system_with(handoff: &str) -> Value {
+    json!({ "role": "system", "content": format!("{SYSTEM_PROMPT}\n\nThis chat continues an earlier one. The handoff from it:\n{handoff}") })
+}
+
+/// Replaces the conversation with a handoff the model writes from it (memory only, like the rest).
+/// If even that request is too long, the oldest exchanges are dropped until it fits. False if
+/// there's nothing to hand off or the model gave no handoff.
+fn hand_off(server: &Server, messages: &mut Vec<Value>) -> bool {
+    loop {
+        if messages.len() <= 1 {
+            return false;
+        }
+        let mut req = messages.clone();
+        req.push(json!({ "role": "user", "content": HANDOFF }));
+        let reply = send(server, &json!({ "messages": req, "max_tokens": 500 }))
+            .and_then(|r| r.into_json::<Value>().map_err(|e| Fail::Other(e.to_string())));
+        match reply {
+            Ok(v) => {
+                let Some(text) = v["choices"][0]["message"]["content"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+                    return false;
+                };
+                *messages = vec![system_with(text)];
+                return true;
+            }
+            Err(Fail::TooLong) => drop_oldest(messages),
+            Err(Fail::Other(_)) => return false,
+        }
+    }
+}
+
+/// Drops the oldest question and its answer after the first one (the opening usually says what
+/// the chat is about); the opening goes only when nothing else is left.
+fn drop_oldest(messages: &mut Vec<Value>) {
+    let from = if messages.len() >= 5 { 3 } else { 1 };
+    let end = messages.len().min(from + 2);
+    messages.drain(from..end);
 }
 
 /// This turn's user message: with RAG, the question plus the best-matching excerpts.
@@ -165,7 +239,8 @@ pub fn preview(text: &str, max: usize) -> String {
     }
 }
 
-pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>) {
+/// `ctx` is the model's memory (context size) in tokens.
+pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
     let mut messages = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
     let stdin = io::stdin();
     let mut rag_on = true;
@@ -229,10 +304,28 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>) {
         let (content, hits) = with_documents(rag.as_deref().filter(|_| rag_on), input);
         let files: Vec<String> = hits.iter().map(|&(c, _)| rag.as_deref().map_or(String::new(), |r| r.label(c))).collect();
         last = hits;
-        let mut turn = messages.clone();
-        turn.push(json!({ "role": "user", "content": content }));
-        match ask(server, &turn) {
-            Ok(answer) => {
+        let turn = |messages: &[Value]| {
+            let mut t = messages.to_vec();
+            t.push(json!({ "role": "user", "content": content }));
+            t
+        };
+        let mut result = ask(server, &turn(&messages));
+        if result == Err(Fail::TooLong) {
+            println!("  (The chat is too long for the model's memory. Summarizing it so it can go on...)");
+            if hand_off(server, &mut messages) {
+                println!("  (Earlier messages were summarized. /clear starts fresh.)\n");
+                result = ask(server, &turn(&messages));
+            }
+        }
+        match result {
+            Err(Fail::TooLong) => {
+                println!("  [WARNING] This question, with the excerpts from your documents, is too long for the model's memory ({ctx} tokens). Try a shorter one, or /rag off.\n");
+            }
+            Err(Fail::Other(e)) => {
+                println!("\n  [ERROR] The AI engine stopped answering: {e}");
+                break;
+            }
+            Ok((answer, used)) => {
                 let tags = cited(&answer, files.len());
                 if !tags.is_empty() {
                     let list: Vec<String> = tags.iter().map(|&t| format!("[{t}] {}", files[t - 1])).collect();
@@ -249,10 +342,14 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>) {
                 }
                 messages.push(json!({ "role": "user", "content": input }));
                 messages.push(json!({ "role": "assistant", "content": answer }));
-            }
-            Err(e) => {
-                println!("\n  [ERROR] The AI engine stopped answering: {e}");
-                break;
+                if used.is_some_and(|u| u as f64 > ctx as f64 * FULL_AT) {
+                    println!("  (The chat is filling the model's memory. Summarizing it so it can go on...)");
+                    if hand_off(server, &mut messages) {
+                        println!("  (Earlier messages were summarized. /clear starts fresh.)\n");
+                    } else {
+                        println!("  (Could not summarize. If the chat gets too long, /clear starts fresh.)\n");
+                    }
+                }
             }
         }
     }
@@ -290,6 +387,56 @@ mod tests {
     fn previews_are_one_short_line() {
         assert_eq!(preview("a\n\nb   c", 10), "a b c");
         assert_eq!(preview("héllo wörld", 5), "héllo...");
+    }
+
+    #[test]
+    fn reads_tokens_used_and_drops_oldest_exchange() {
+        let last = r#"data: {"choices":[],"usage":{"completion_tokens":7,"prompt_tokens":16,"total_tokens":23}}"#;
+        assert_eq!(sse_used(last), Some(23));
+        assert_eq!(sse_used(r#"data: {"choices":[{"delta":{"content":"x"}}]}"#), None);
+
+        let m = |role: &str, c: &str| json!({ "role": role, "content": c });
+        let mut msgs = vec![m("system", "s"), m("user", "q1"), m("assistant", "a1"), m("user", "q2"), m("assistant", "a2")];
+        drop_oldest(&mut msgs);
+        assert_eq!(msgs, vec![m("system", "s"), m("user", "q1"), m("assistant", "a1")], "the opening stays longest");
+        drop_oldest(&mut msgs);
+        drop_oldest(&mut msgs);
+        assert_eq!(msgs.len(), 1, "the system prompt always stays");
+        assert!(system_with("goal: X").to_string().contains("goal: X"));
+    }
+
+    /// Needs the drive's engine and a chat model in ../.system (not in CI):
+    /// cargo test -- --ignored long_chat
+    #[test]
+    #[ignore]
+    fn long_chat_is_handed_off_not_ended() {
+        let sys = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.system");
+        let engine = sys.join(if cfg!(windows) { "windows" } else { "linux" });
+        let model = crate::picker::list_models(&sys).into_iter().min_by(|a, b| a.gb.total_cmp(&b.gb)).expect("a model in .system");
+        let mut server = start_server(&engine, &model.path, 1024, "auto", &["--reasoning-budget", "0"]).unwrap();
+        wait_ready(&mut server).unwrap();
+        let m = |role: &str, c: String| json!({ "role": role, "content": c });
+        let mut msgs = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
+        msgs.push(m("user", "My cat is named Biscuit. Remember that.".into()));
+        msgs.push(m("assistant", "Got it: your cat is Biscuit.".into()));
+        for i in 0..6 {
+            msgs.push(m("user", format!("Filler question {i}: {}", "tell me about the weather ".repeat(25))));
+            msgs.push(m("assistant", "It varies. ".repeat(40)));
+        }
+        let mut turn = msgs.clone();
+        turn.push(m("user", "And tomorrow?".into()));
+        let too_long = send(&server, &json!({ "messages": turn, "max_tokens": 5 })).err();
+        if too_long != Some(Fail::TooLong) || !hand_off(&server, &mut msgs) {
+            let _ = server.child.kill();
+            panic!("no handoff ({too_long:?})");
+        }
+        assert_eq!(msgs.len(), 1);
+        msgs.push(m("user", "What is my cat's name? One word.".into()));
+        let v: Value = send(&server, &json!({ "messages": msgs, "max_tokens": 10 })).unwrap().into_json().unwrap();
+        let _ = server.child.kill();
+        let answer = v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string();
+        println!("handoff: {}\nanswer: {answer}", msgs[0]["content"]);
+        assert!(answer.contains("Biscuit"), "{answer}");
     }
 
     #[test]
