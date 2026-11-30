@@ -276,7 +276,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
                 }
                 for (n, &(c, score)) in last.iter().enumerate() {
                     println!("  [{}] {}  (score {score:.2})", n + 1, r.label(c));
-                    println!("      {}", preview(&r.index.chunks[c].text, 150));
+                    println!("      {}", preview(r.text(c), 150));
                 }
                 if !last.is_empty() {
                     println!();

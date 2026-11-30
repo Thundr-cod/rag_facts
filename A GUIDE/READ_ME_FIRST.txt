@@ -245,6 +245,10 @@ license texts are included on this drive.
   - To never save it, start the launcher with --ram-index (for
     example: WindowsLaunch.bat --ram-index). The copy is then
     kept in memory only and rebuilt every launch.
+  - Your drive may come with a built-in library of documents
+    (in .system/library). The AI searches it along with yours
+    and cites it as library/... in its sources. It is not your
+    data: --forget and encryption leave it alone.
   - Anyone holding the drive can read the data folder and the
     saved copy, unless you turn on encryption: answer y to
     "Protect your documents with a passphrase?" or start the

@@ -23,4 +23,6 @@ facts-rs/target/
 data/
 .system/rag/
 .system/vault/
+# Built-in library shipped on the drive (and its prebuilt index); not part of the repo
+.system/library/
 .system/embed/*.gguf

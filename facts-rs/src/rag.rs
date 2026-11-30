@@ -2,6 +2,11 @@
 //! chunks + vectors in .system/rag/index.bin (the one thing facts saves, with consent), and pull
 //! the best-matching chunks into each question. Questions, prompts and retrieved chunks stay in
 //! memory only.
+//!
+//! The library is a second, separate set of documents that ships with the drive in
+//! .system/library, with its own prebuilt index (.system/library/.index.bin, made by
+//! `facts --build-library`). It is never vaulted, encrypted or deleted by `--forget`, and needs no
+//! consent: it isn't the user's.
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -117,10 +122,19 @@ impl Index {
     }
 }
 
+/// What RAG indexes this launch.
+pub struct Docs {
+    pub model: EmbedModel,
+    pub files: Vec<FileEntry>, // the user's documents (data/ or the vault)
+    pub vault: Option<Vault>,
+    pub user_docs: bool, // false: data/ isn't indexed this launch (none there, no consent, no passphrase)
+    pub library: Vec<FileEntry>,
+}
+
 #[allow(clippy::large_enum_variant)] // made once per launch
 pub enum Plan {
     Off(String),
-    On { model: EmbedModel, files: Vec<FileEntry>, vault: Option<Vault> },
+    On(Docs),
 }
 
 pub fn data_dir(root: &Path) -> PathBuf {
@@ -134,6 +148,21 @@ fn index_path(system_dir: &Path) -> PathBuf {
 }
 fn index_age_path(system_dir: &Path) -> PathBuf {
     rag_dir(system_dir).join("index.bin.age") // the index when encryption is on
+}
+pub fn library_dir(system_dir: &Path) -> PathBuf {
+    system_dir.join("library")
+}
+fn library_index_path(system_dir: &Path) -> PathBuf {
+    library_dir(system_dir).join(".index.bin") // hidden, so scan() skips it
+}
+
+/// The library's documents. Modified times are left out (0): copying the library to a new drive
+/// can change them, and that must not re-embed everything on first launch. A changed document is
+/// noticed by its size.
+pub fn library_scan(system_dir: &Path) -> Vec<FileEntry> {
+    let mut files = scan(&library_dir(system_dir));
+    files.iter_mut().for_each(|f| f.mtime = 0);
+    files
 }
 
 /// `facts --forget`: deletes the saved index.
@@ -277,11 +306,13 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
     let data = data_dir(root);
     let _ = fs::create_dir_all(&data); // so users can see where documents go
     let encrypted = vault::is_on(system_dir);
-    if scan(&data).is_empty() && (!encrypted || vault::scan(system_dir).is_empty()) {
-        if !ram_only {
-            // Every document was removed: drop the saved copies too.
-            let _ = forget(system_dir);
-        }
+    let library = library_scan(system_dir);
+    let no_user_docs = scan(&data).is_empty() && (!encrypted || vault::scan(system_dir).is_empty());
+    if no_user_docs && !ram_only {
+        // Every document was removed: drop the saved copies too.
+        let _ = forget(system_dir);
+    }
+    if no_user_docs && library.is_empty() {
         return Plan::Off("no .txt, .md or .pdf files in data/".into());
     }
     if ram_gb < MIN_RAM_GB {
@@ -291,10 +322,21 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
         Ok(m) => m,
         Err(e) => return Plan::Off(e),
     };
+    if no_user_docs {
+        return Plan::On(Docs { model, files: vec![], vault: None, user_docs: false, library });
+    }
+    // Without the user's documents, RAG still runs on the library.
+    let library_only = |model, why: &str, library: Vec<FileEntry>| {
+        if library.is_empty() {
+            return Plan::Off(why.into());
+        }
+        println!("  Your documents: off ({why}); using the built-in library only.");
+        Plan::On(Docs { model, files: vec![], vault: None, user_docs: false, library })
+    };
     let mut new_vault = None;
     if !encrypted && !ram_only && !index_path(system_dir).exists() {
         if !ask_consent() {
-            return Plan::Off("not allowed this launch; you'll be asked again next time".into());
+            return library_only(model, "not allowed this launch; you'll be asked again next time", library);
         }
         if ask("  Protect your documents with a passphrase? [y/N]: ").eq_ignore_ascii_case("y") {
             match setup_vault(system_dir) {
@@ -305,11 +347,11 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
         }
     }
     if !encrypted && new_vault.is_none() {
-        return Plan::On { model, files: scan(&data), vault: None };
+        return Plan::On(Docs { model, files: scan(&data), vault: None, user_docs: true, library });
     }
     match open_vault(root, system_dir, new_vault) {
-        Ok(v) => Plan::On { model, files: v.scan(), vault: Some(v) },
-        Err(why) => Plan::Off(why),
+        Ok(v) => Plan::On(Docs { model, files: v.scan(), vault: Some(v), user_docs: true, library }),
+        Err(why) => library_only(model, &why, library),
     }
 }
 
@@ -611,14 +653,32 @@ fn save(system_dir: &Path, index: &Index, vault: Option<&Vault>) -> io::Result<(
     Ok(())
 }
 
+/// The library's index (never encrypted: the library isn't the user's).
+fn load_library(system_dir: &Path) -> Option<Index> {
+    bincode::deserialize(&fs::read(library_index_path(system_dir)).ok()?).ok()
+}
+
+fn save_library(system_dir: &Path, index: &Index) -> io::Result<()> {
+    let path = library_index_path(system_dir);
+    if index.files.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    vault::write_atomic(&path, &bincode::serialize(index).map_err(io::Error::other)?)
+}
+
 pub struct Rag {
     pub server: Server,
     pub model: EmbedModel,
-    pub index: Index,
+    index: Index,   // the user's documents
+    library: Index, // .system/library; in hit numbers its chunks come after the user's
     root: PathBuf,
     system_dir: PathBuf,
     persist: bool, // false with --ram-index: the index lives in memory only
     vault: Option<Vault>, // Some when encryption is on: documents are read from .system/vault
+    user_docs: bool, // false: only the library is indexed this launch
 }
 
 /// A file's text as (page, text): one entry with page 0 for .txt / .md, one per page for PDFs.
@@ -793,28 +853,49 @@ fn read_retrying(
     }
 }
 
+/// The best TOP_K chunks from the user's index and the library together: (chunk number, score),
+/// best first. Chunk numbers count the user's chunks first, then the library's.
+fn best(user: &Index, library: &Index, dim: usize, q: &[f32]) -> Vec<(usize, f32)> {
+    let n = user.chunks.len();
+    let mut hits = top_k(&user.vectors, dim, q, TOP_K, MIN_SCORE);
+    hits.extend(top_k(&library.vectors, dim, q, TOP_K, MIN_SCORE).into_iter().map(|(c, s)| (n + c, s)));
+    hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+    hits.truncate(TOP_K);
+    hits
+}
+
+/// Chunk number -> (its index, the chunk in it, label prefix).
+fn locate<'a>(user: &'a Index, library: &'a Index, chunk: usize) -> (&'a Index, usize, &'static str) {
+    match chunk.checked_sub(user.chunks.len()) {
+        None => (user, chunk, ""),
+        Some(c) => (library, c, "library/"),
+    }
+}
+
+/// How a chunk is named in tags and citations: `notes.md`, `report.pdf p.4`, or
+/// `library/guide.pdf p.2`.
+fn label(user: &Index, library: &Index, chunk: usize) -> String {
+    let (index, c, prefix) = locate(user, library, chunk);
+    let file = &index.files[index.chunks[c].file as usize].path;
+    match index.chunks[c].page {
+        0 => format!("{prefix}{file}"),
+        p => format!("{prefix}{file} p.{p}"),
+    }
+}
+
 impl Rag {
-    /// Loads the saved index (unless `persist` is false: --ram-index), brings it up to date with
-    /// data/ and saves it if anything changed. If the update fails, the saved index is still used;
+    /// Loads the saved indexes (the user's not when `persist` is false: --ram-index), brings them
+    /// up to date and saves what changed. If the update fails, the saved indexes are still used;
     /// with nothing usable the embedding server is stopped.
-    pub fn open(
-        root: &Path,
-        system_dir: &Path,
-        model: EmbedModel,
-        files: Vec<FileEntry>,
-        vault: Option<Vault>,
-        server: Server,
-        persist: bool,
-    ) -> Result<Rag, String> {
-        let index = persist
-            .then(|| load(system_dir, vault.as_ref()))
-            .flatten()
-            .filter(|i| i.matches(&model))
-            .unwrap_or_else(|| Index::new(&model));
-        let mut rag = Rag { server, model, index, root: root.into(), system_dir: system_dir.into(), persist, vault };
-        match rag.refresh(files) {
+    pub fn open(root: &Path, system_dir: &Path, docs: Docs, server: Server, persist: bool) -> Result<Rag, String> {
+        let Docs { model, files, vault, user_docs, library } = docs;
+        let usable = |i: Option<Index>| i.filter(|i| i.matches(&model)).unwrap_or_else(|| Index::new(&model));
+        let index = usable((persist && user_docs).then(|| load(system_dir, vault.as_ref())).flatten());
+        let lib = usable(load_library(system_dir));
+        let mut rag = Rag { server, model, index, library: lib, root: root.into(), system_dir: system_dir.into(), persist, vault, user_docs };
+        match rag.refresh(files, library) {
             Ok(_) => Ok(rag),
-            Err(e) if !rag.index.chunks.is_empty() => {
+            Err(e) if !rag.index.chunks.is_empty() || !rag.library.chunks.is_empty() => {
                 println!("\n  [WARNING] Could not index new or changed documents ({e}); using the saved index. /reindex tries again.");
                 Ok(rag)
             }
@@ -825,9 +906,29 @@ impl Rag {
         }
     }
 
-    /// `/reindex` (and launch): embeds new and changed files from `files`. Returns whether anything
-    /// changed. On failure the previous index stays in use.
-    fn refresh(&mut self, files: Vec<FileEntry>) -> Result<bool, String> {
+    /// `/reindex` (and launch): embeds new and changed files from `files` (the user's; ignored
+    /// unless `user_docs`) and `library`. Returns whether anything changed. On failure the
+    /// previous index stays in use.
+    fn refresh(&mut self, files: Vec<FileEntry>, library: Vec<FileEntry>) -> Result<bool, String> {
+        let lib = self.refresh_library(library);
+        let user = if self.user_docs { self.refresh_user(files) } else { Ok(false) };
+        Ok(lib? | user?)
+    }
+
+    fn refresh_library(&mut self, files: Vec<FileEntry>) -> Result<bool, String> {
+        let dir = library_dir(&self.system_dir);
+        let mut read = |rel: &str| fs::read(dir.join(rel)).map(Zeroizing::new);
+        let Some(index) = update(&self.model, files, &self.server, &self.library, &mut read)? else { return Ok(false) };
+        self.library = index;
+        if self.persist {
+            if let Err(e) = save_library(&self.system_dir, &self.library) {
+                println!("  [WARNING] Could not save the library index ({e}); it will be rebuilt next launch.");
+            }
+        }
+        Ok(true)
+    }
+
+    fn refresh_user(&mut self, files: Vec<FileEntry>) -> Result<bool, String> {
         let data = data_dir(&self.root);
         let vault = &self.vault;
         let mut read = |rel: &str| match vault {
@@ -851,38 +952,55 @@ impl Rag {
         Ok(true)
     }
 
-    /// `/reindex`: rescans data/ without restarting.
+    /// `/reindex`: rescans data/ and the library without restarting.
     /// With encryption on, new files in data/ are vaulted first.
     pub fn reindex(&mut self) -> Result<bool, String> {
         let data = data_dir(&self.root);
-        let files = match &self.vault {
-            Some(v) => {
+        let files = match (&self.vault, self.user_docs) {
+            (_, false) => {
+                if !scan(&data).is_empty() {
+                    println!("  Your documents in data/ weren't turned on this launch; restart facts to add them.");
+                }
+                vec![]
+            }
+            (Some(v), true) => {
                 for w in v.absorb(&data) {
                     println!("  [WARNING] {w}");
                 }
                 v.scan()
             }
-            None => scan(&data),
+            (None, true) => scan(&data),
         };
-        self.refresh(files)
+        self.refresh(files, library_scan(&self.system_dir))
     }
 
     pub fn status(&self) -> String {
-        let files = self.index.chunks.iter().map(|c| c.file).collect::<std::collections::HashSet<_>>().len();
+        let count = |i: &Index| (i.chunks.len(), i.chunks.iter().map(|c| c.file).collect::<std::collections::HashSet<_>>().len());
         let place = match (self.persist, self.vault.is_some()) {
             (true, true) => "stored encrypted on this drive",
             (true, false) => "stored on this drive",
             (false, _) => "in memory only, not saved",
         };
-        let mut s = format!("RAG index: {} chunks from {files} files ({place})", self.index.chunks.len());
+        let mut lines = vec![];
+        if self.user_docs {
+            let (chunks, files) = count(&self.index);
+            lines.push(format!("RAG index: {chunks} chunks from {files} files ({place})"));
+        }
+        if !self.library.files.is_empty() {
+            let (chunks, files) = count(&self.library);
+            lines.push(format!("Library: {chunks} chunks from {files} files (built in)"));
+        }
         let (dir, place) = if self.vault.is_some() { ("", " in the vault") } else { ("data/", "") };
         for (f, why) in &self.index.skipped {
-            s.push_str(&format!("\n  [WARNING] Skipped {dir}{}{place}: {why}", self.index.files[*f as usize].path));
+            lines.push(format!("[WARNING] Skipped {dir}{}{place}: {why}", self.index.files[*f as usize].path));
         }
-        s
+        for (f, why) in &self.library.skipped {
+            lines.push(format!("[WARNING] Skipped library/{}: {why}", self.library.files[*f as usize].path));
+        }
+        lines.join("\n  ")
     }
 
-    /// Best chunks for a question: (chunk index, score).
+    /// Best chunks for a question from both indexes: (chunk number, score), best first.
     pub fn search(&self, question: &str) -> Result<Vec<(usize, f32)>, String> {
         // Keep the question within the model's input limit.
         let mut end = question.len().min(self.model.target_tokens() * CHARS_PER_TOKEN);
@@ -890,28 +1008,25 @@ impl Rag {
             end -= 1;
         }
         let q = embed(&self.server, &[format!("{}{}", self.model.query_prefix(), &question[..end])])?.pop().unwrap_or_default();
-        Ok(top_k(&self.index.vectors, self.model.dim, &q, TOP_K, MIN_SCORE))
+        Ok(best(&self.index, &self.library, self.model.dim, &q))
     }
 
-    pub fn file_of(&self, chunk: usize) -> &str {
-        &self.index.files[self.index.chunks[chunk].file as usize].path
+    pub fn text(&self, chunk: usize) -> &str {
+        let (index, c, _) = locate(&self.index, &self.library, chunk);
+        &index.chunks[c].text
     }
 
-    /// How a chunk is named in tags and citations: `notes.md`, or `report.pdf p.4`.
     pub fn label(&self, chunk: usize) -> String {
-        match self.index.chunks[chunk].page {
-            0 => self.file_of(chunk).to_string(),
-            p => format!("{} p.{p}", self.file_of(chunk)),
-        }
+        label(&self.index, &self.library, chunk)
     }
 
     /// The user message for this turn: tagged excerpts, then the question.
     pub fn prompt(&self, question: &str, hits: &[(usize, f32)]) -> String {
         let mut s = String::from(
-            "Answer the question using the excerpts from the user's documents below. Cite the excerpts you use by their tags, like [1], at the end of each sentence that uses them. If the excerpts don't contain the answer, say so, then answer from general knowledge.\n\n",
+            "Answer the question using the excerpts from documents below. Cite the excerpts you use by their tags, like [1], at the end of each sentence that uses them. If the excerpts don't contain the answer, say so, then answer from general knowledge.\n\n",
         );
         for (n, &(c, _)) in hits.iter().enumerate() {
-            s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, self.label(c), self.index.chunks[c].text));
+            s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, self.label(c), self.text(c)));
         }
         s.push_str(&format!("Question: {question}"));
         s
@@ -1233,6 +1348,67 @@ mod tests {
         // ram_gb 0 stops plan() before any question is asked.
         assert!(matches!(plan(&root, &sys, 0.0, false), Plan::Off(why) if why.contains("8 GB")));
         assert!(index_path(&sys).exists(), "vaulted documents keep the index");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn library_hits_merge_with_the_users_and_are_labelled() {
+        let m = EmbedModel { dim: 2, ..tiny_model() };
+        let f = |p: &str| FileEntry { path: p.into(), size: 1, mtime: 0 };
+        let mut user = Index::new(&m);
+        user.files = vec![f("notes.md")];
+        user.chunks = vec![chunk(0, "mine"), chunk(0, "unrelated")];
+        user.vectors = vec![0.8, 0.6, 0.0, 1.0];
+        let mut lib = Index::new(&m);
+        lib.files = vec![f("guide.pdf")];
+        lib.chunks = vec![Chunk { page: 3, ..chunk(0, "theirs") }];
+        lib.vectors = vec![1.0, 0.0];
+        let hits = best(&user, &lib, 2, &[1.0, 0.0]);
+        assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![2, 0], "library first (better score), unrelated dropped");
+        assert_eq!(label(&user, &lib, 2), "library/guide.pdf p.3");
+        assert_eq!(label(&user, &lib, 0), "notes.md");
+        assert_eq!(locate(&user, &lib, 2).0.chunks[0].text, "theirs");
+        // No user documents: library chunks are numbered from 0.
+        let none = Index::new(&m);
+        assert_eq!(best(&none, &lib, 2, &[1.0, 0.0]), vec![(0, 1.0)]);
+        assert_eq!(label(&none, &lib, 0), "library/guide.pdf p.3");
+    }
+
+    #[test]
+    fn library_is_separate_from_the_users_documents() {
+        let root = crate::vault::tests::test_dir("library");
+        let sys = root.join(".system");
+        let lib = library_dir(&sys);
+        fs::create_dir_all(lib.join("manuals")).unwrap();
+        fs::write(lib.join("manuals/pump.md"), "pump").unwrap();
+        fs::create_dir_all(sys.join("embed")).unwrap();
+        fs::write(sys.join("embed/bge-small-en-v1.5-q8_0.gguf"), crate::model_header::tests::fake_embed_header()).unwrap();
+
+        // The library index is saved next to the documents but never scanned as one.
+        let mut index = Index::new(&tiny_model());
+        index.files = library_scan(&sys);
+        save_library(&sys, &index).unwrap();
+        assert!(library_index_path(&sys).exists());
+        assert_eq!(library_scan(&sys), vec![FileEntry { path: "manuals/pump.md".into(), size: 4, mtime: 0 }], "mtime left out");
+        assert_eq!(load_library(&sys).unwrap().files, index.files);
+
+        // An empty data/ still runs RAG on the library, without consent, and never offers a vault.
+        match plan(&root, &sys, 16.0, false) {
+            Plan::On(d) => assert!(!d.user_docs && d.files.is_empty() && d.vault.is_none() && d.library.len() == 1),
+            Plan::Off(why) => panic!("RAG off: {why}"),
+        }
+        // --forget and encryption leave the library alone.
+        save(&sys, &Index::new(&tiny_model()), None).unwrap();
+        assert!(forget(&sys).unwrap());
+        fs::write(data_dir(&root).join("mine.md"), "mine").unwrap();
+        encrypt_with(&root, &sys, crate::vault::tests::quick(&sys, "pw")).unwrap();
+        assert!(lib.join("manuals/pump.md").exists() && library_index_path(&sys).exists());
+        let v = Vault::unlock(&sys, "pw".to_string().into()).unwrap();
+        assert_eq!(v.scan().iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["mine.md"], "only the user's file is vaulted");
+
+        // Removing every library document deletes its index.
+        save_library(&sys, &Index::new(&tiny_model())).unwrap();
+        assert!(!library_index_path(&sys).exists());
         let _ = fs::remove_dir_all(root);
     }
 

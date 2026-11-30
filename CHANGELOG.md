@@ -8,6 +8,8 @@ For setup help see [README.md](README.md).
 
 ## facts 0.0.6 — Review fixes (unreleased)
 
+- **Built-in library.** A drive can ship documents of its own in `.system/library/`, separate from the user's `data/`. `facts --build-library` builds their index (`.system/library/.index.bin`) ahead of time, so users never wait for it. Every question searches both sets; library passages are cited as `library/...`. The library needs no consent, is never encrypted, vaulted or deleted by `--forget`, and is matched by path and size (not date), so copying the drive doesn't re-index it. With no user documents, no consent or no passphrase, RAG runs on the library alone.
+
 - **Pulling the drive right after encrypting can no longer lose a document.** Every vault file, key file and saved index is flushed to the drive before it replaces the old one, so the plaintext in `data/` is only deleted once its encrypted copy is really on the chip (before, it could still sit in the computer's write cache).
 - **A failed encryption setup no longer leaves encryption half on.** If the vault key can't be written (drive full, write error), the new `.system/vault/` folder is removed again. Before, the empty folder made every launch ask for a passphrase that could open nothing, and `--encrypt` / `--decrypt` couldn't fix it.
 - **One document that fails to index no longer turns off document search.** At launch, if new or changed files can't be indexed, the saved index is still used, with a warning; `/reindex` tries again.

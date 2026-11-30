@@ -80,6 +80,7 @@ enum Flag {
     Forget,
     Encrypt,
     Decrypt,
+    BuildLibrary,
     Run { ram_index: bool },
 }
 
@@ -91,14 +92,15 @@ impl Flag {
                 "--forget" => Flag::Forget,
                 "--encrypt" => Flag::Encrypt,
                 "--decrypt" => Flag::Decrypt,
+                "--build-library" => Flag::BuildLibrary,
                 "--ram-index" => {
                     ram_index = true;
                     continue;
                 }
-                other => return Err(format!("Unknown option {other}. Options: --ram-index, --forget, --encrypt, --decrypt, --version.")),
+                other => return Err(format!("Unknown option {other}. Options: --ram-index, --forget, --encrypt, --decrypt, --build-library, --version.")),
             };
             if action.replace(f).is_some() {
-                return Err("Use only one of --forget, --encrypt and --decrypt at a time.".into());
+                return Err("Use only one of --forget, --encrypt, --decrypt and --build-library at a time.".into());
             }
         }
         match action {
@@ -150,6 +152,13 @@ fn main() {
             }
             if vault::is_on(&system_dir) {
                 println!("  Your encrypted documents in .system/vault were kept; 'facts --decrypt' turns encryption off.");
+            }
+            return;
+        }
+        Flag::BuildLibrary => {
+            match build_library(&root, &system_dir, &engine_dir(&system_dir, platform())) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
             }
             return;
         }
@@ -220,7 +229,7 @@ fn main() {
     };
     // The embedding server runs next to the chat model, so its memory comes off the budget.
     let budget = match &rag_plan {
-        rag::Plan::On { model, .. } => budget - model.need_gb(),
+        rag::Plan::On(docs) => budget - docs.model.need_gb(),
         rag::Plan::Off(_) => budget,
     };
     let pick = picker::pick(&system_dir, &engine, budget, ctx, &host, plat == Platform::MacIntel)
@@ -276,37 +285,64 @@ fn main() {
 /// launch (plain chat still runs) with the reason shown.
 fn start_rag(root: &Path, system_dir: &Path, engine: &Path, plan: rag::Plan, persist: bool) -> Option<rag::Rag> {
     let off = |why: &str| println!("  RAG: off ({why})");
-    let (model, files, vault) = match plan {
+    let docs = match plan {
         rag::Plan::Off(why) => {
             off(&why);
             return None;
         }
-        rag::Plan::On { model, files, vault } => (model, files, vault),
+        rag::Plan::On(docs) => docs,
     };
-    let place = if vault.is_some() { "in the vault (encrypted)" } else { "in data/" };
-    println!("  Documents: {} file(s) {place}, embedding model {}", files.len(), model.name);
-    // Whole input in one batch (embedding models aren't causal); CPU, so it never competes for VRAM.
-    let n = model.ctx.to_string();
-    let extra = ["--embedding", "-b", &n, "-ub", &n, "-np", "1"];
-    let mut server = match chat::start_server(engine, &model.path, model.ctx as u32, "0", &extra) {
+    let place = if docs.vault.is_some() { "in the vault (encrypted)" } else { "in data/" };
+    let library = match docs.library.len() {
+        0 => String::new(),
+        n => format!(" + {n} in the built-in library"),
+    };
+    println!("  Documents: {} file(s) {place}{library}, embedding model {}", docs.files.len(), docs.model.name);
+    let server = match start_embedding(engine, &docs.model) {
         Ok(s) => s,
         Err(e) => {
-            off(&format!("could not start the embedding engine: {e}"));
+            off(&e);
             return None;
         }
     };
-    if let Err(e) = chat::wait_ready(&mut server) {
-        let _ = server.child.kill();
-        off(&e);
-        return None;
-    }
-    match rag::Rag::open(root, system_dir, model, files, vault, server, persist) {
+    match rag::Rag::open(root, system_dir, docs, server, persist) {
         Ok(r) => Some(r),
         Err(e) => {
             off(&format!("indexing failed: {e}"));
             None
         }
     }
+}
+
+/// Starts the embedding server. Whole input in one batch (embedding models aren't causal); CPU,
+/// so it never competes for VRAM.
+fn start_embedding(engine: &Path, model: &rag::EmbedModel) -> Result<chat::Server, String> {
+    let n = model.ctx.to_string();
+    let extra = ["--embedding", "-b", &n, "-ub", &n, "-np", "1"];
+    let mut server = chat::start_server(engine, &model.path, model.ctx as u32, "0", &extra)
+        .map_err(|e| format!("could not start the embedding engine: {e}"))?;
+    if let Err(e) = chat::wait_ready(&mut server) {
+        let _ = server.child.kill();
+        return Err(e);
+    }
+    Ok(server)
+}
+
+/// `facts --build-library`: builds the index of .system/library so the drive ships with it and no
+/// user waits for it. Only new and changed documents are embedded; the user's are not touched.
+fn build_library(root: &Path, system_dir: &Path, engine: &Path) -> Result<String, String> {
+    let library = rag::library_scan(system_dir);
+    if library.is_empty() {
+        return Err("No .txt, .md or .pdf files in .system/library.".into());
+    }
+    let model = rag::find_model(system_dir)?;
+    println!("  Library: {} file(s), embedding model {}", library.len(), model.name);
+    let server = start_embedding(engine, &model)?;
+    let docs = rag::Docs { model, files: vec![], vault: None, user_docs: false, library };
+    let mut r = rag::Rag::open(root, system_dir, docs, server, true)?;
+    let _ = r.server.child.kill();
+    let _ = r.server.child.wait();
+    Ok(format!("{}\n  Saved in .system/library/.index.bin.", r.status()))
 }
 
 #[cfg(test)]
@@ -324,6 +360,8 @@ mod tests {
         assert_eq!(parse(&["--encrypt"]), Ok(Flag::Encrypt));
         assert_eq!(parse(&["--decrypt"]), Ok(Flag::Decrypt));
         assert_eq!(parse(&["--forget"]), Ok(Flag::Forget));
+        assert_eq!(parse(&["--build-library"]), Ok(Flag::BuildLibrary));
+        assert!(parse(&["--build-library", "--ram-index"]).is_err());
         assert!(parse(&["--encrypt", "--decrypt"]).is_err());
         assert!(parse(&["--forget", "--ram-index"]).is_err());
         assert!(parse(&["--encrpyt"]).unwrap_err().contains("Unknown option --encrpyt"));

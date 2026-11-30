@@ -120,6 +120,15 @@ Without it, anyone holding the drive can read `data/` and the index. Encryption 
 - **Format:** each vault has its own random [age](https://age-encryption.org) key, kept in the hidden `.system/vault/.key.age` (plus an identical `.key-copy.age`) and locked with your passphrase (scrypt, slow on purpose so guessing is slow). Unlocking takes about a second per launch; documents and the index are encrypted to the key, which is instant. If `facts` is ever gone, `age -d -i .key.age -o notes.md notes.md.age` (inside `.system/vault/`) opens a document; age asks for the passphrase.
 - **Limits:** a forgotten passphrase means the documents are gone, with no recovery. Never delete the two hidden key files: without them the passphrase opens nothing. Flash drives spread writes across the chip, so plaintext deleted from `data/` may still be recoverable with lab tools; turn encryption on before adding files for the strongest protection. File names stay readable in `.system/vault/`. Models, engines and the per-PC model pick are not encrypted (nothing personal in them).
 
+#### Built-in library (drive builders)
+
+A drive can ship with its own set of documents, kept apart from the user's: put `.txt`, `.md` and `.pdf` files in `.system/library/` (subfolders are fine), then run `facts --build-library` once (for example `.system\facts-windows.exe --build-library`) to build their index, `.system/library/.index.bin`. Ship both; users then never wait for the library to be indexed. Re-running it only embeds new and changed files.
+
+- **Searched with the user's documents:** every question searches both; library passages are cited as `library/guide.pdf p.4`. With no documents in `data/` (or no consent, or no passphrase) the library is still searched on its own.
+- **Not the user's:** no consent question, never encrypted or moved into the vault, never deleted by `--forget`. Users don't need to touch it.
+- **Copying drives:** library files are matched by path and size, not date, so imaging or copying the drive doesn't trigger a rebuild. Build the index with the same embedding model that ships in `.system/embed/`; with a different one it is rebuilt at first launch.
+- **Not in git:** `.system/library/` is in `.gitignore`.
+
 Thinking mode is OFF for fast, direct answers. It and the context size are set in the launcher's source (`facts-rs/src/main.rs`); `A GUIDE/READ_ME_FIRST.txt` explains the trade-offs under ADVANCED TWEAKS.
 
 ## What's In the Box
@@ -151,6 +160,7 @@ facts (v1.5)/
     ├── windows/                   # Windows engine (+ llama-bench.exe)
     ├── linux/                     # Linux engine (+ llama-bench)
     ├── embed/                     # Embedding model for RAG (bge-small-en-v1.5)
+    ├── library/                   # Built-in documents shipped with the drive (+ hidden .index.bin)
     ├── rag/index.bin              # Saved RAG index (only after you say yes; index.bin.age if encrypted)
     ├── vault/                     # Your documents, encrypted (only if you turn encryption on)
     ├── Qwen3.5-4B-abliterated.Q8_0.gguf     # High performance model (~4.5GB)
