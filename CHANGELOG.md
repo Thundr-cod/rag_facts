@@ -14,7 +14,7 @@ For setup help see [README.md](README.md).
 - **Same embedding model only:** on a drive whose `.system/embed/` model isn't the one the library was built with, it is switched off with a warning naming the expected model (it is never rebuilt on a user's PC). Chat, the user's documents and the in-RAM library keep working.
 - **Engine errors keep their reason** (e.g. an input over the embedding model's limit) instead of only the HTTP status.
 - **New `ivf` build profile** (`cargo build --profile ivf`, opt-level 3) for the drive builder; the shipped launcher stays size-optimised. New direct dependency `flate2` (already used through pdf-extract; nothing new downloaded).
-- Design, measurements and decisions: `handoff/IVF_LIBRARY_DESIGN.md`.
+- Design, measurements and decisions: `facts-rs/IVF_DESIGN.md`.
 
 ## facts 0.0.6 — Review fixes (unreleased)
 

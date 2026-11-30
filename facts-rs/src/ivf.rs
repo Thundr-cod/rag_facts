@@ -5,7 +5,7 @@
 //!
 //! `facts --build-ivf <rag_data> <work>` builds it in stages that can be stopped at any point and
 //! resumed by running the same command (progress lives in `<work>/progress.json`), then copies the
-//! result to `.system/library/ivf/`. See handoff/IVF_LIBRARY_DESIGN.md.
+//! result to `.system/library/ivf/`. See facts-rs/IVF_DESIGN.md.
 //!
 //! Files (all little-endian):
 //! - `meta.bin`      bincode `Meta` (written last when copying: no meta = no index)

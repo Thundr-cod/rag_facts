@@ -131,7 +131,7 @@ A drive can ship with its own set of documents, kept apart from the user's: put 
 
 #### Library on disk (large prepped collections)
 
-For collections far too big for RAM (Wikipedia and the like, already prepped into a `rag_data` folder of `part-*.jsonl.gz` chunk files plus `manifest.json`), the drive builder makes a **library on disk** in `.system/library/ivf/`. Its vectors stay on the drive, grouped by similarity; each question reads only the nearest groups (~30 MB, a fraction of a second on a USB 3 stick), so launch RAM stays around 60 MB however big it is. Design and measurements: `handoff/IVF_LIBRARY_DESIGN.md`.
+For collections far too big for RAM (Wikipedia and the like, already prepped into a `rag_data` folder of `part-*.jsonl.gz` chunk files plus `manifest.json`), the drive builder makes a **library on disk** in `.system/library/ivf/`. Its vectors stay on the drive, grouped by similarity; each question reads only the nearest groups (~30 MB, a fraction of a second on a USB 3 stick), so launch RAM stays around 60 MB however big it is. Design and measurements: `facts-rs/IVF_DESIGN.md`.
 
 Build it on a PC with a GPU (embedding Wikipedia takes about a day and a half on an RTX 5070), with a build of facts optimised for speed:
 
