@@ -251,7 +251,7 @@ pub fn setup_vault(system_dir: &Path) -> Result<Option<Vault>, String> {
 
 /// Unlocks the vault and moves new plaintext from data/ into it. Err is why RAG is off.
 fn open_vault(root: &Path, system_dir: &Path, vault: Option<Vault>) -> Result<Vault, String> {
-    let mut v = match vault {
+    let v = match vault {
         Some(v) => v,
         None => vault::ask_unlock(system_dir, "plain chat only").map_err(|e| match e {
             Unlock::Skipped => "no passphrase".to_string(),
@@ -336,7 +336,7 @@ pub fn encrypt_cmd(root: &Path, system_dir: &Path) -> Result<String, String> {
 }
 
 /// `--encrypt` after the passphrase: everything but the questions, so tests can run it.
-fn encrypt_with(root: &Path, system_dir: &Path, mut v: Vault) -> Result<String, String> {
+fn encrypt_with(root: &Path, system_dir: &Path, v: Vault) -> Result<String, String> {
     let data = data_dir(root);
     let before = scan(&data);
     for w in v.absorb(&data) {
@@ -355,7 +355,6 @@ fn encrypt_with(root: &Path, system_dir: &Path, mut v: Vault) -> Result<String, 
     }
     // A plain index the load above couldn't read (damaged, old format) goes too.
     let _ = fs::remove_file(index_path(system_dir));
-    v.clear_cache();
     Ok("Encryption is on. Your documents are in .system/vault; each launch asks for the passphrase.".into())
 }
 
@@ -385,7 +384,7 @@ pub fn decrypt_cmd(root: &Path, system_dir: &Path) -> Result<String, String> {
 
 /// `--decrypt` after the passphrase. `go_on` is asked (with the list) when some documents can't
 /// be decrypted; no keeps encryption on.
-fn decrypt_with(root: &Path, system_dir: &Path, mut v: Vault, go_on: &mut dyn FnMut(&[String]) -> bool) -> Result<String, String> {
+fn decrypt_with(root: &Path, system_dir: &Path, v: Vault, go_on: &mut dyn FnMut(&[String]) -> bool) -> Result<String, String> {
     let before = v.scan();
     let data = data_dir(root);
     let out = v.export(&data).map_err(|e| format!("Could not decrypt everything ({e}). The vault was kept."))?;
@@ -796,7 +795,8 @@ fn read_retrying(
 
 impl Rag {
     /// Loads the saved index (unless `persist` is false: --ram-index), brings it up to date with
-    /// data/ and saves it if anything changed. On failure the embedding server is stopped.
+    /// data/ and saves it if anything changed. If the update fails, the saved index is still used;
+    /// with nothing usable the embedding server is stopped.
     pub fn open(
         root: &Path,
         system_dir: &Path,
@@ -814,6 +814,10 @@ impl Rag {
         let mut rag = Rag { server, model, index, root: root.into(), system_dir: system_dir.into(), persist, vault };
         match rag.refresh(files) {
             Ok(_) => Ok(rag),
+            Err(e) if !rag.index.chunks.is_empty() => {
+                println!("\n  [WARNING] Could not index new or changed documents ({e}); using the saved index. /reindex tries again.");
+                Ok(rag)
+            }
             Err(e) => {
                 let _ = rag.server.child.kill();
                 Err(e)
@@ -825,15 +829,12 @@ impl Rag {
     /// changed. On failure the previous index stays in use.
     fn refresh(&mut self, files: Vec<FileEntry>) -> Result<bool, String> {
         let data = data_dir(&self.root);
-        let vault = &mut self.vault;
+        let vault = &self.vault;
         let mut read = |rel: &str| match vault {
             Some(v) => v.read(rel),
             None => fs::read(data.join(rel)).map(Zeroizing::new),
         };
         let updated = update(&self.model, files, &self.server, &self.index, &mut read);
-        if let Some(v) = &mut self.vault {
-            v.clear_cache();
-        }
         let Some(index) = updated? else { return Ok(false) };
         self.index = index;
         if self.persist {
@@ -854,7 +855,7 @@ impl Rag {
     /// With encryption on, new files in data/ are vaulted first.
     pub fn reindex(&mut self) -> Result<bool, String> {
         let data = data_dir(&self.root);
-        let files = match &mut self.vault {
+        let files = match &self.vault {
             Some(v) => {
                 for w in v.absorb(&data) {
                     println!("  [WARNING] {w}");
@@ -1211,6 +1212,30 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn empty_data_deletes_the_saved_index_except_on_ram_index() {
+        let root = crate::vault::tests::test_dir("plan");
+        let sys = root.join(".system");
+        let saved = || {
+            save(&sys, &Index::new(&tiny_model()), None).unwrap();
+        };
+        saved();
+        assert!(matches!(plan(&root, &sys, 16.0, true), Plan::Off(_)));
+        assert!(index_path(&sys).exists(), "--ram-index never deletes");
+        assert!(matches!(plan(&root, &sys, 16.0, false), Plan::Off(_)));
+        assert!(!rag_dir(&sys).exists(), "no documents: the saved copy goes");
+
+        // With a vaulted document, data/ being empty doesn't mean the documents are gone.
+        saved();
+        let v = crate::vault::tests::quick(&sys, "pw");
+        fs::write(data_dir(&root).join("a.md"), "alpha").unwrap();
+        assert!(v.absorb(&data_dir(&root)).is_empty());
+        // ram_gb 0 stops plan() before any question is asked.
+        assert!(matches!(plan(&root, &sys, 0.0, false), Plan::Off(why) if why.contains("8 GB")));
+        assert!(index_path(&sys).exists(), "vaulted documents keep the index");
+        let _ = fs::remove_dir_all(root);
+    }
+
     fn dir_of(sys: &Path) -> PathBuf {
         sys.join("vault")
     }
@@ -1236,9 +1261,8 @@ mod tests {
         let marker = &format!("quokka-{}-marker", std::process::id()); // built at run time: the test binary itself must not match
         fs::write(data.join("note.md"), format!("The code is {marker}.")).unwrap();
         fs::write(data.join("r.pdf"), make_pdf(&[marker])).unwrap();
-        let mut v = crate::vault::tests::quick(&sys, "pw");
+        let v = crate::vault::tests::quick(&sys, "pw");
         assert!(v.absorb(&data).is_empty());
-        v.clear_cache();
         // Read and parse both documents from the vault, then save and reload the index.
         let mut index = Index::new(&EmbedModel { path: "x".into(), name: "m".into(), bytes: 1, ctx: 512, dim: 1 });
         for f in v.scan() {
