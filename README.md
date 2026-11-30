@@ -129,6 +129,28 @@ A drive can ship with its own set of documents, kept apart from the user's: put 
 - **Copying drives:** library files are matched by path and size, not date, so imaging or copying the drive doesn't trigger a rebuild. Build the index with the same embedding model that ships in `.system/embed/`; with a different one it is rebuilt at first launch.
 - **Not in git:** `.system/library/` is in `.gitignore`.
 
+#### Library on disk (large prepped collections)
+
+For collections far too big for RAM (Wikipedia and the like, already prepped into a `rag_data` folder of `part-*.jsonl.gz` chunk files plus `manifest.json`), the drive builder makes a **library on disk** in `.system/library/ivf/`. Its vectors stay on the drive, grouped by similarity; each question reads only the nearest groups (~30 MB, a fraction of a second on a USB 3 stick), so launch RAM stays around 60 MB however big it is. Design and measurements: `handoff/IVF_LIBRARY_DESIGN.md`.
+
+Build it on a PC with a GPU (embedding Wikipedia takes about a day and a half on an RTX 5070), with a build of facts optimised for speed:
+
+```
+cd facts-rs
+set CARGO_TARGET_DIR=C:\facts-target
+set RUSTFLAGS=-C target-feature=+crt-static -C target-cpu=native
+cargo build --profile ivf
+set FACTS_ROOT=D:\facts
+C:\facts-target\ivf\facts.exe --build-ivf C:\path\to\rag_data C:\path\to\work_folder
+```
+
+Keep `CARGO_TARGET_DIR` and the work folder on a fast internal disk: compiling with the output on a USB stick took over 20 minutes and hadn't finished (50 s on an NVMe), and the build writes ~65 GB of work files. `FACTS_ROOT` is the drive; the embedding model and llama-server are taken from there and the finished library is copied there.
+
+- **Stop and resume:** Ctrl+C (or a reboot) at any point; run the same command again to continue. `facts --ivf-status <work_folder>` shows progress and time left. Changing `rag_data` or the embedding model mid-build is refused, so old and new work are never mixed.
+- **Steps:** re-split chunks to 256 tokens and embed them (GPU), train the groups (k-means), sort every chunk into its group, check search quality against an exact search (picks how many groups to read for ≥95% recall), then copy to `.system/library/ivf/` (needs ~40 GB free on the drive; `meta.bin` is copied last, so a half-copied library is ignored).
+- **Same model only:** it works only with the embedding model it was built with. On a drive with a different model in `.system/embed/` it is switched off with a warning naming the expected model; it is never rebuilt on a user's PC.
+- **Citations:** `Wikipedia: Treaty of Ghent § Terms`; loose PDFs as `library/manual.pdf p.4`.
+
 Thinking mode is OFF for fast, direct answers. It and the context size are set in the launcher's source (`facts-rs/src/main.rs`); `A GUIDE/READ_ME_FIRST.txt` explains the trade-offs under ADVANCED TWEAKS.
 
 ## What's In the Box

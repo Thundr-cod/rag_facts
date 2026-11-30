@@ -19,6 +19,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::chat::{self, Server};
+use crate::ivf;
 use crate::model_header;
 use crate::vault::{self, Plain, Unlock, Vault};
 
@@ -51,7 +52,7 @@ impl EmbedModel {
     }
     /// BAAI's English bge models retrieve better when short questions carry this instruction
     /// (documents are embedded as-is). Other models get the question unchanged.
-    fn query_prefix(&self) -> &'static str {
+    pub(crate) fn query_prefix(&self) -> &'static str {
         let n = self.name.to_lowercase();
         if n.contains("bge") && n.contains("-en") {
             "Represent this sentence for searching relevant passages: "
@@ -307,12 +308,13 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
     let _ = fs::create_dir_all(&data); // so users can see where documents go
     let encrypted = vault::is_on(system_dir);
     let library = library_scan(system_dir);
+    let no_library = library.is_empty() && !ivf::Shelf::present(system_dir);
     let no_user_docs = scan(&data).is_empty() && (!encrypted || vault::scan(system_dir).is_empty());
     if no_user_docs && !ram_only {
         // Every document was removed: drop the saved copies too.
         let _ = forget(system_dir);
     }
-    if no_user_docs && library.is_empty() {
+    if no_user_docs && no_library {
         return Plan::Off("no .txt, .md or .pdf files in data/".into());
     }
     if ram_gb < MIN_RAM_GB {
@@ -327,7 +329,7 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
     }
     // Without the user's documents, RAG still runs on the library.
     let library_only = |model, why: &str, library: Vec<FileEntry>| {
-        if library.is_empty() {
+        if no_library {
             return Plan::Off(why.into());
         }
         println!("  Your documents: off ({why}); using the built-in library only.");
@@ -533,7 +535,7 @@ pub fn chunk_text(text: &str, target: usize, overlap: usize) -> Vec<(usize, &str
 }
 
 /// Splits a chunk in half (at a word) until each part has at most `limit` tokens.
-fn fit_tokens(
+pub(crate) fn fit_tokens(
     offset: usize,
     text: &str,
     limit: usize,
@@ -608,7 +610,7 @@ pub fn cited(answer: &str, n: usize) -> Vec<usize> {
     out
 }
 
-fn embed(server: &Server, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+pub(crate) fn embed(server: &Server, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
     let v = chat::post(server, "/v1/embeddings", &json!({ "input": texts, "model": "embed" }))?;
     let data = v["data"].as_array().ok_or("embedding server gave no data")?;
     let mut rows = vec![Vec::new(); texts.len()];
@@ -621,7 +623,7 @@ fn embed(server: &Server, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
     Ok(rows)
 }
 
-fn count_tokens(server: &Server, text: &str) -> Result<usize, String> {
+pub(crate) fn count_tokens(server: &Server, text: &str) -> Result<usize, String> {
     let v = chat::post(server, "/tokenize", &json!({ "content": text }))?;
     v["tokens"].as_array().map(Vec::len).ok_or_else(|| "tokenizer gave no tokens".into())
 }
@@ -679,6 +681,15 @@ pub struct Rag {
     persist: bool, // false with --ram-index: the index lives in memory only
     vault: Option<Vault>, // Some when encryption is on: documents are read from .system/vault
     user_docs: bool, // false: only the library is indexed this launch
+    shelf: Option<ivf::Shelf>, // the library on disk (.system/library/ivf), if installed and usable
+}
+
+/// One excerpt found for a question.
+#[derive(Clone, Debug)]
+pub struct Hit {
+    pub score: f32,
+    pub label: String, // `notes.md`, `library/guide.pdf p.2`, `Wikipedia: Treaty of Ghent § Terms`
+    pub text: String,
 }
 
 /// A file's text as (page, text): one entry with page 0 for .txt / .md, one per page for PDFs.
@@ -892,10 +903,18 @@ impl Rag {
         let usable = |i: Option<Index>| i.filter(|i| i.matches(&model)).unwrap_or_else(|| Index::new(&model));
         let index = usable((persist && user_docs).then(|| load(system_dir, vault.as_ref())).flatten());
         let lib = usable(load_library(system_dir));
-        let mut rag = Rag { server, model, index, library: lib, root: root.into(), system_dir: system_dir.into(), persist, vault, user_docs };
+        let shelf = match ivf::Shelf::present(system_dir).then(|| ivf::Shelf::open(&ivf::dir(system_dir), &model)) {
+            None => None,
+            Some(Ok(s)) => Some(s),
+            Some(Err(why)) => {
+                println!("  [WARNING] Library on disk: off ({why}).");
+                None
+            }
+        };
+        let mut rag = Rag { server, model, index, library: lib, root: root.into(), system_dir: system_dir.into(), persist, vault, user_docs, shelf };
         match rag.refresh(files, library) {
             Ok(_) => Ok(rag),
-            Err(e) if !rag.index.chunks.is_empty() || !rag.library.chunks.is_empty() => {
+            Err(e) if !rag.index.chunks.is_empty() || !rag.library.chunks.is_empty() || rag.shelf.is_some() => {
                 println!("\n  [WARNING] Could not index new or changed documents ({e}); using the saved index. /reindex tries again.");
                 Ok(rag)
             }
@@ -990,6 +1009,9 @@ impl Rag {
             let (chunks, files) = count(&self.library);
             lines.push(format!("Library: {chunks} chunks from {files} files (built in)"));
         }
+        if let Some(s) = &self.shelf {
+            lines.push(format!("Library on disk: {} chunks from {} sources (built in)", s.meta.chunks, s.meta.sources.len()));
+        }
         let (dir, place) = if self.vault.is_some() { ("", " in the vault") } else { ("data/", "") };
         for (f, why) in &self.index.skipped {
             lines.push(format!("[WARNING] Skipped {dir}{}{place}: {why}", self.index.files[*f as usize].path));
@@ -1000,33 +1022,46 @@ impl Rag {
         lines.join("\n  ")
     }
 
-    /// Best chunks for a question from both indexes: (chunk number, score), best first.
-    pub fn search(&self, question: &str) -> Result<Vec<(usize, f32)>, String> {
+    /// Best excerpts for a question from the user's index, the library and the library on disk,
+    /// best first.
+    pub fn search(&self, question: &str) -> Result<Vec<Hit>, String> {
         // Keep the question within the model's input limit.
         let mut end = question.len().min(self.model.target_tokens() * CHARS_PER_TOKEN);
         while !question.is_char_boundary(end) {
             end -= 1;
         }
         let q = embed(&self.server, &[format!("{}{}", self.model.query_prefix(), &question[..end])])?.pop().unwrap_or_default();
-        Ok(best(&self.index, &self.library, self.model.dim, &q))
-    }
-
-    pub fn text(&self, chunk: usize) -> &str {
-        let (index, c, _) = locate(&self.index, &self.library, chunk);
-        &index.chunks[c].text
-    }
-
-    pub fn label(&self, chunk: usize) -> String {
-        label(&self.index, &self.library, chunk)
+        let mut hits: Vec<Hit> = best(&self.index, &self.library, self.model.dim, &q)
+            .into_iter()
+            .map(|(c, score)| {
+                let (index, i, _) = locate(&self.index, &self.library, c);
+                Hit { score, label: label(&self.index, &self.library, c), text: index.chunks[i].text.clone() }
+            })
+            .collect();
+        if let Some(shelf) = &self.shelf {
+            let found = shelf.search(&q, TOP_K, MIN_SCORE).and_then(|ids| {
+                ids.into_iter()
+                    .map(|(id, score)| shelf.chunk(id).map(|r| Hit { score, label: shelf.label(&r), text: r.text }))
+                    .collect::<std::io::Result<Vec<Hit>>>()
+            });
+            match found {
+                Ok(h) => hits.extend(h),
+                // A drive pulled out or a damaged file: the other documents still answer.
+                Err(e) => println!("  [WARNING] The library on disk could not be read ({e})."),
+            }
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        hits.truncate(TOP_K);
+        Ok(hits)
     }
 
     /// The user message for this turn: tagged excerpts, then the question.
-    pub fn prompt(&self, question: &str, hits: &[(usize, f32)]) -> String {
+    pub fn prompt(&self, question: &str, hits: &[Hit]) -> String {
         let mut s = String::from(
             "Answer the question using the excerpts from documents below. Cite the excerpts you use by their tags, like [1], at the end of each sentence that uses them. If the excerpts don't contain the answer, say so, then answer from general knowledge.\n\n",
         );
-        for (n, &(c, _)) in hits.iter().enumerate() {
-            s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, self.label(c), self.text(c)));
+        for (n, h) in hits.iter().enumerate() {
+            s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, h.label, h.text));
         }
         s.push_str(&format!("Question: {question}"));
         s

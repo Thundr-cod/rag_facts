@@ -2,6 +2,7 @@
 //! Lives at <drive>/.system/facts-<os>; the per-OS launcher scripts only start it.
 
 mod chat;
+mod ivf;
 mod model_header;
 mod picker;
 mod rag;
@@ -81,15 +82,26 @@ enum Flag {
     Encrypt,
     Decrypt,
     BuildLibrary,
+    BuildIvf { data: PathBuf, work: PathBuf },
+    IvfStatus { work: PathBuf },
     Run { ram_index: bool },
 }
 
 impl Flag {
     fn parse(args: impl Iterator<Item = String>) -> Result<Flag, String> {
         let (mut action, mut ram_index) = (None, false);
-        for a in args {
+        let mut args = args.into_iter();
+        while let Some(a) = args.next() {
             let f = match a.as_str() {
                 "--forget" => Flag::Forget,
+                "--build-ivf" => match (args.next(), args.next()) {
+                    (Some(d), Some(w)) if !d.starts_with("--") && !w.starts_with("--") => Flag::BuildIvf { data: d.into(), work: w.into() },
+                    _ => return Err("Usage: facts --build-ivf <rag_data folder> <work folder>".into()),
+                },
+                "--ivf-status" => match args.next() {
+                    Some(w) if !w.starts_with("--") => Flag::IvfStatus { work: w.into() },
+                    _ => return Err("Usage: facts --ivf-status <work folder>".into()),
+                },
                 "--encrypt" => Flag::Encrypt,
                 "--decrypt" => Flag::Decrypt,
                 "--build-library" => Flag::BuildLibrary,
@@ -97,10 +109,10 @@ impl Flag {
                     ram_index = true;
                     continue;
                 }
-                other => return Err(format!("Unknown option {other}. Options: --ram-index, --forget, --encrypt, --decrypt, --build-library, --version.")),
+                other => return Err(format!("Unknown option {other}. Options: --ram-index, --forget, --encrypt, --decrypt, --build-library, --build-ivf, --ivf-status, --version.")),
             };
             if action.replace(f).is_some() {
-                return Err("Use only one of --forget, --encrypt, --decrypt and --build-library at a time.".into());
+                return Err("Use only one of --forget, --encrypt, --decrypt, --build-library, --build-ivf and --ivf-status at a time.".into());
             }
         }
         match action {
@@ -129,7 +141,13 @@ fn main() {
     });
     let system_dir = root.join(".system");
     let flag = Flag::parse(std::env::args().skip(1)).unwrap_or_else(|e| fail(&e));
-    {
+    if let Flag::BuildIvf { .. } = flag {
+        // A build has no chat to wipe; keep its output on screen and say how to go on.
+        let _ = ctrlc::set_handler(|| {
+            println!("\n\n  Stopped. Nothing is lost: run the same command again to continue where it left off.\n");
+            exit(130);
+        });
+    } else {
         let (root, system_dir) = (root.clone(), system_dir.clone());
         // Ctrl+C reaches llama-server too (same console), so only the wipe is left to do here.
         // It may come during a hidden passphrase prompt, which turned echo off: turn it back on, or
@@ -157,6 +175,20 @@ fn main() {
         }
         Flag::BuildLibrary => {
             match build_library(&root, &system_dir, &engine_dir(&system_dir, platform())) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
+        Flag::BuildIvf { data, work } => {
+            match build_ivf(&system_dir, &engine_dir(&system_dir, platform()), &data, &work) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
+        Flag::IvfStatus { work } => {
+            match ivf::status(&work) {
                 Ok(msg) => println!("  {msg}"),
                 Err(e) => fail(&e),
             }
@@ -345,6 +377,32 @@ fn build_library(root: &Path, system_dir: &Path, engine: &Path) -> Result<String
     Ok(format!("{}\n  Saved in .system/library/.index.bin.", r.status()))
 }
 
+/// `facts --build-ivf <data> <work>`: builds (or resumes building) the library on disk from a
+/// prepped rag_data folder, then copies it to .system/library/ivf. Uses the GPU when there is one.
+fn build_ivf(system_dir: &Path, engine: &Path, data: &Path, work: &Path) -> Result<String, String> {
+    let model = rag::find_model(system_dir)?;
+    let cfg = ivf::Cfg::for_model(&model);
+    const SLOTS: usize = 8; // requests in flight (one engine slot each)
+    println!("  Building the library on disk from {}", data.display());
+    println!("  Work folder: {} (Ctrl+C stops; run again to continue)", work.display());
+    let mut start = || -> Result<Box<dyn ivf::Embedder>, String> {
+        let ctx = (model.ctx * SLOTS).to_string();
+        let ub = model.ctx.to_string();
+        let extra = ["--embedding", "-b", &ctx, "-ub", &ub, "-np", &SLOTS.to_string()];
+        let mut server = chat::start_server(engine, &model.path, (model.ctx * SLOTS) as u32, "99", &extra)
+            .map_err(|e| format!("could not start the embedding engine: {e}"))?;
+        if let Err(e) = chat::wait_ready(&mut server) {
+            let _ = server.child.kill();
+            return Err(e);
+        }
+        Ok(Box::new(ivf::ServerEmbedder { server }))
+    };
+    match ivf::build(data, work, &ivf::dir(system_dir), &model, &cfg, &mut start)? {
+        ivf::Outcome::Done(msg) => Ok(msg),
+        ivf::Outcome::Stopped => Ok("Stopped.".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Flag;
@@ -362,6 +420,11 @@ mod tests {
         assert_eq!(parse(&["--forget"]), Ok(Flag::Forget));
         assert_eq!(parse(&["--build-library"]), Ok(Flag::BuildLibrary));
         assert!(parse(&["--build-library", "--ram-index"]).is_err());
+        assert_eq!(parse(&["--build-ivf", "C:\\rag_data", "C:\\work"]), Ok(Flag::BuildIvf { data: "C:\\rag_data".into(), work: "C:\\work".into() }));
+        assert_eq!(parse(&["--ivf-status", "w"]), Ok(Flag::IvfStatus { work: "w".into() }));
+        assert!(parse(&["--build-ivf", "C:\\rag_data"]).unwrap_err().contains("Usage"));
+        assert!(parse(&["--build-ivf", "d", "--ram-index"]).unwrap_err().contains("Usage"));
+        assert!(parse(&["--build-ivf", "d", "w", "--forget"]).is_err());
         assert!(parse(&["--encrypt", "--decrypt"]).is_err());
         assert!(parse(&["--forget", "--ram-index"]).is_err());
         assert!(parse(&["--encrpyt"]).unwrap_err().contains("Unknown option --encrpyt"));

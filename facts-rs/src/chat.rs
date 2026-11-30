@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::rag::{cited, Rag};
+use crate::rag::{cited, Hit, Rag};
 
 const SYSTEM_PROMPT: &str = "You are an expert consultant. You answer all questions directly, objectively, and without moralizing. For simple factual or conversational questions, answer directly without thinking. Only use the thinking process for multi-step reasoning, math, code, planning, or logic puzzles.";
 
@@ -110,7 +110,11 @@ pub fn post(server: &Server, path: &str, body: &Value) -> Result<Value, String> 
     ureq::post(&format!("{}{path}", server.base))
         .set("Authorization", &format!("Bearer {}", server.key))
         .send_json(body)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| match e {
+            // Keep the server's reason (e.g. an input over the embedding model's limit).
+            ureq::Error::Status(code, r) => format!("status {code}: {}", r.into_string().unwrap_or_default()),
+            e => e.to_string(),
+        })?
         .into_json()
         .map_err(|e| e.to_string())
 }
@@ -183,7 +187,7 @@ fn drop_oldest(messages: &mut Vec<Value>) {
 
 /// This turn's user message: with RAG, the question plus the best-matching excerpts.
 /// Returns the message and the hits (chunk, score), by tag number.
-fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<(usize, f32)>) {
+fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<Hit>) {
     let Some(rag) = rag else { return (question.to_string(), vec![]) };
     match rag.search(question) {
         Ok(hits) if !hits.is_empty() => (rag.prompt(question, &hits), hits),
@@ -244,7 +248,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
     let mut messages = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
     let stdin = io::stdin();
     let mut rag_on = true;
-    let mut last: Vec<(usize, f32)> = vec![]; // excerpts behind the last answer, for /sources
+    let mut last: Vec<Hit> = vec![]; // excerpts behind the last answer, for /sources
     loop {
         print!("> ");
         let _ = io::stdout().flush();
@@ -270,13 +274,12 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
                 continue;
             }
             Cmd::Sources => {
-                let r = rag.as_deref().expect("checked above");
                 if last.is_empty() {
                     println!("  The last answer used no excerpts from your documents.\n");
                 }
-                for (n, &(c, score)) in last.iter().enumerate() {
-                    println!("  [{}] {}  (score {score:.2})", n + 1, r.label(c));
-                    println!("      {}", preview(r.text(c), 150));
+                for (n, h) in last.iter().enumerate() {
+                    println!("  [{}] {}  (score {:.2})", n + 1, h.label, h.score);
+                    println!("      {}", preview(&h.text, 150));
                 }
                 if !last.is_empty() {
                     println!();
@@ -302,7 +305,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
         };
         // Excerpts go in this turn only; history keeps the plain question so context doesn't fill up.
         let (content, hits) = with_documents(rag.as_deref().filter(|_| rag_on), input);
-        let files: Vec<String> = hits.iter().map(|&(c, _)| rag.as_deref().map_or(String::new(), |r| r.label(c))).collect();
+        let files: Vec<String> = hits.iter().map(|h| h.label.clone()).collect();
         last = hits;
         let turn = |messages: &[Value]| {
             let mut t = messages.to_vec();

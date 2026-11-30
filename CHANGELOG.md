@@ -6,6 +6,16 @@ For setup help see [README.md](README.md).
 
 ---
 
+## facts 0.0.7 — Library on disk (M7, unreleased)
+
+- **Library on disk for very large collections** (Wikipedia and the like): `.system/library/ivf/`. Its vectors stay on the drive, grouped by similarity (IVF); each question reads only the nearest groups (~30 MB, a fraction of a second on a USB 3 stick), so launch RAM stays around 60 MB whatever its size. Every question searches it together with the user's `data/` and the in-RAM library; the best 5 excerpts win. Citations read `Wikipedia: Treaty of Ghent § Terms` (PDFs: `library/manual.pdf p.4`). `/sources` and the launch status line include it.
+- **`facts --build-ivf <rag_data> <work>`** (drive builders) builds it from a prepped `rag_data` folder (`part-*.jsonl.gz` + `manifest.json`): re-split to the same 256-token chunks as the rest of facts (each piece repeats its article title), embed on the GPU (8 requests in flight, ~700 chunks/s on an RTX 5070), train the groups (k-means), sort every chunk into its group, check search quality against an exact search (picks how many groups to read for ≥95% recall), then copy to the drive (`meta.bin` last, so a half-copied library is ignored).
+- **Stop and resume:** Ctrl+C, a reboot or a crash lose at most a few seconds; running the same command continues. `facts --ivf-status <work>` shows progress and time left. A work folder started from a different `rag_data` or embedding model is refused, so old and new work are never mixed.
+- **Same embedding model only:** on a drive whose `.system/embed/` model isn't the one the library was built with, it is switched off with a warning naming the expected model (it is never rebuilt on a user's PC). Chat, the user's documents and the in-RAM library keep working.
+- **Engine errors keep their reason** (e.g. an input over the embedding model's limit) instead of only the HTTP status.
+- **New `ivf` build profile** (`cargo build --profile ivf`, opt-level 3) for the drive builder; the shipped launcher stays size-optimised. New direct dependency `flate2` (already used through pdf-extract; nothing new downloaded).
+- Design, measurements and decisions: `handoff/IVF_LIBRARY_DESIGN.md`.
+
 ## facts 0.0.6 — Review fixes (unreleased)
 
 - **Built-in library.** A drive can ship documents of its own in `.system/library/`, separate from the user's `data/`. `facts --build-library` builds their index (`.system/library/.index.bin`) ahead of time, so users never wait for it. Every question searches both sets; library passages are cited as `library/...`. The library needs no consent, is never encrypted, vaulted or deleted by `--forget`, and is matched by path and size (not date), so copying the drive doesn't re-index it. With no user documents, no consent or no passphrase, RAG runs on the library alone.
