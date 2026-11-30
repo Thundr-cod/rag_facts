@@ -9,7 +9,6 @@
 //! encrypted to that key, which is instant. Everything is standard age: if facts is ever gone,
 //! `age -d -i .key.age -o notes.md notes.md.age` opens a document (age asks for the passphrase).
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -31,8 +30,6 @@ pub struct Vault {
     dir: PathBuf,
     recipient: age::x25519::Recipient,
     identity: age::x25519::Identity,
-    /// Plaintext of files vaulted this launch, so indexing them doesn't decrypt them again.
-    cache: HashMap<String, Plain>,
 }
 
 pub fn dir(system_dir: &Path) -> PathBuf {
@@ -138,19 +135,30 @@ fn decrypt_err(e: age::DecryptError) -> Unlock {
     }
 }
 
-/// Writes `bytes` to a temp file next to `path`, reads it back to check it, then renames it into
-/// place, so a crash, a full drive or a pulled drive never leaves half a file under the real name.
+/// Writes `bytes` to a temp file next to `path`, flushes it to the drive, reads it back to check it,
+/// then renames it into place, so a crash, a full drive or a pulled drive never leaves half a file
+/// under the real name. The flush matters: callers delete the plaintext right after, and without it
+/// the bytes may still sit in the OS cache when the drive is pulled out.
 /// The temp name isn't a document type, so it's never scanned or indexed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".facts-tmp");
     let tmp = PathBuf::from(tmp);
     let result = (|| {
-        fs::write(&tmp, bytes)?;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
         if *Zeroizing::new(fs::read(&tmp)?) != *bytes {
             return Err(io::Error::other(format!("{} didn't match after writing", path.display())));
         }
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        // The rename lives in the folder's entry; flush that too (best effort: Windows can't open folders).
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -168,7 +176,7 @@ fn lock_key(identity: &age::x25519::Identity, pass: SecretString, log_n: u8) -> 
 
 impl Vault {
     fn with_key(dir: PathBuf, identity: age::x25519::Identity) -> Vault {
-        Vault { dir, recipient: identity.to_public(), identity, cache: HashMap::new() }
+        Vault { dir, recipient: identity.to_public(), identity }
     }
 
     /// Turns encryption on: creates .system/vault/ with a new key, locked with `pass`.
@@ -178,9 +186,12 @@ impl Vault {
     fn create_with(system_dir: &Path, pass: SecretString, log_n: u8) -> io::Result<Vault> {
         let v = Vault::with_key(dir(system_dir), age::x25519::Identity::generate());
         fs::create_dir_all(&v.dir)?;
-        let locked = lock_key(&v.identity, pass, log_n)?;
-        for name in KEYS {
-            write_atomic(&v.dir.join(name), &locked)?;
+        let made = lock_key(&v.identity, pass, log_n).and_then(|locked| KEYS.iter().try_for_each(|name| write_atomic(&v.dir.join(name), &locked)));
+        if let Err(e) = made {
+            // The folder alone means "encryption is on": without a key that state could never be
+            // opened or turned off. Callers only create when no vault exists, so nothing else is in it.
+            let _ = fs::remove_dir_all(&v.dir);
+            return Err(e);
         }
         Ok(v)
     }
@@ -248,16 +259,8 @@ impl Vault {
         scan_dir(&self.dir)
     }
 
-    /// Forgets plaintext kept from this launch's vaulting (zeroed on drop).
-    pub fn clear_cache(&mut self) {
-        self.cache.clear();
-    }
-
     /// A document's plaintext, in memory.
-    pub fn read(&mut self, rel: &str) -> io::Result<Plain> {
-        if let Some(p) = self.cache.remove(rel) {
-            return Ok(p);
-        }
+    pub fn read(&self, rel: &str) -> io::Result<Plain> {
         self.decrypt_io(&fs::read(self.path_of(rel))?)
     }
 
@@ -266,7 +269,7 @@ impl Vault {
     /// the same document is just removed from data/, a newer one (an edit) replaces the vaulted
     /// copy, and an older, different one is vaulted next to it under a new name, so nothing is lost.
     /// Returns warnings (files that stay in data/, and copies kept side by side).
-    pub fn absorb(&mut self, data: &Path) -> Vec<String> {
+    pub fn absorb(&self, data: &Path) -> Vec<String> {
         let files = crate::rag::scan(data);
         let mut warnings = vec![];
         for (n, f) in files.iter().enumerate() {
@@ -288,7 +291,7 @@ impl Vault {
     }
 
     /// Vaults data/<rel>. Some(new name) when it was kept next to a different vaulted copy.
-    fn absorb_one(&mut self, src: &Path, rel: &str) -> io::Result<Option<String>> {
+    fn absorb_one(&self, src: &Path, rel: &str) -> io::Result<Option<String>> {
         let plain = Zeroizing::new(fs::read(src)?);
         let mut to = rel.to_string();
         if let Ok(vaulted) = fs::metadata(self.path_of(rel)) {
@@ -305,29 +308,26 @@ impl Vault {
                 to = free_name(rel, "older copy", |r| self.path_of(r).exists());
             }
         }
-        let plain = self.store(src, &to, plain, None)?;
-        let renamed = (to != rel).then(|| to.clone());
-        self.cache.insert(to, plain);
-        Ok(renamed)
+        self.store(src, &to, &plain, None)?;
+        Ok((to != rel).then_some(to))
     }
 
     /// Vaults one file's bytes as <rel>.age, then deletes `src`. `check` overrides the identity
     /// used to verify (tests use it to force a failed check).
-    fn store(&self, src: &Path, rel: &str, plain: Plain, check: Option<&age::x25519::Identity>) -> io::Result<Plain> {
+    fn store(&self, src: &Path, rel: &str, plain: &[u8], check: Option<&age::x25519::Identity>) -> io::Result<()> {
         let dst = self.path_of(rel);
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
         // The ciphertext must decrypt to the document, and the file on disk must equal the
         // ciphertext (write_atomic reads it back), so the copy on disk opens to the document.
-        let cipher = self.encrypt(&plain)?;
+        let cipher = self.encrypt(plain)?;
         let back = age::decrypt(check.unwrap_or(&self.identity), &cipher).map_err(|e| io::Error::other(format!("check failed: {e}")))?;
-        if Zeroizing::new(back) != plain {
+        if *Zeroizing::new(back) != *plain {
             return Err(io::Error::other("check failed: the encrypted copy didn't match"));
         }
         write_atomic(&dst, &cipher).map_err(|e| io::Error::other(format!("check failed: {e}")))?;
-        fs::remove_file(src)?;
-        Ok(plain)
+        fs::remove_file(src)
     }
 
     /// `facts --decrypt`: writes every readable document back into data/ (checked, through
@@ -335,7 +335,7 @@ impl Vault {
     /// data/ already has a different file at that path, both are kept: the vaulted one gets a new
     /// name. A document that can't be decrypted is listed and skipped, so it can't block the
     /// others. A failed write stops the run (the vault stays as it is).
-    pub fn export(&mut self, data: &Path) -> io::Result<Export> {
+    pub fn export(&self, data: &Path) -> io::Result<Export> {
         let mut out = Export::default();
         for f in self.scan() {
             let Ok(plain) = self.read(&f.path) else {
@@ -473,9 +473,8 @@ pub mod tests {
         for n in ["a.md", "b.md", "c.md"] {
             fs::write(data.join(n), n).unwrap();
         }
-        let mut v = quick(&sys, "pw");
+        let v = quick(&sys, "pw");
         assert!(v.absorb(&data).is_empty());
-        v.clear_cache();
         fs::write(v.path_of("b.md"), b"bad sector").unwrap();
         let out = v.export(&data).unwrap();
         assert_eq!(out.unreadable, vec!["b.md"]);
@@ -496,14 +495,13 @@ pub mod tests {
         fs::write(data.join("sub/a.md"), "alpha").unwrap();
         fs::write(data.join("b.txt"), "beta").unwrap();
         fs::write(data.join("photo.jpg"), "not a document").unwrap();
-        let mut v = quick(&sys, "pw");
+        let v = quick(&sys, "pw");
         assert!(v.absorb(&data).is_empty());
         assert!(!data.join("sub/a.md").exists() && !data.join("b.txt").exists());
         assert!(data.join("photo.jpg").exists(), "other files are left alone");
         let paths: Vec<String> = v.scan().into_iter().map(|f| f.path).collect();
         assert_eq!(paths, vec!["b.txt", "sub/a.md"], "key files are hidden");
-        assert_eq!(*v.read("sub/a.md").unwrap(), b"alpha"); // from the cache
-        assert_eq!(*v.read("sub/a.md").unwrap(), b"alpha"); // from disk
+        assert_eq!(*v.read("sub/a.md").unwrap(), b"alpha");
 
         // --decrypt puts them back.
         let same = |p: &str| (p.to_string(), p.to_string());
@@ -527,7 +525,7 @@ pub mod tests {
         for (name, text) in [("same.md", "one"), ("edit.md", "v1"), ("old.md", "new text")] {
             fs::write(data.join(name), text).unwrap();
         }
-        let mut v = quick(&sys, "pw");
+        let v = quick(&sys, "pw");
         assert!(v.absorb(&data).is_empty());
         for name in ["same.md", "edit.md", "old.md"] {
             set_age(&v.path_of(name), 100); // vaulted 100 s ago
@@ -541,12 +539,11 @@ pub mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("old (older copy).md"));
         assert!(crate::rag::scan(&data).is_empty(), "everything vaulted");
-        v.clear_cache();
-        let read = |v: &mut Vault, p: &str| String::from_utf8(v.read(p).unwrap().to_vec()).unwrap();
-        assert_eq!(read(&mut v, "same.md"), "one");
-        assert_eq!(read(&mut v, "edit.md"), "v2", "the newer edit replaces the vaulted copy");
-        assert_eq!(read(&mut v, "old.md"), "new text", "the newer vaulted copy is kept");
-        assert_eq!(read(&mut v, "old (older copy).md"), "old text");
+        let read = |v: &Vault, p: &str| String::from_utf8(v.read(p).unwrap().to_vec()).unwrap();
+        assert_eq!(read(&v, "same.md"), "one");
+        assert_eq!(read(&v, "edit.md"), "v2", "the newer edit replaces the vaulted copy");
+        assert_eq!(read(&v, "old.md"), "new text", "the newer vaulted copy is kept");
+        assert_eq!(read(&v, "old (older copy).md"), "old text");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -557,9 +554,8 @@ pub mod tests {
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join("a.md"), "alpha").unwrap();
         fs::write(data.join("b.md"), "beta").unwrap();
-        let mut v = quick(&sys, "pw");
+        let v = quick(&sys, "pw");
         assert!(v.absorb(&data).is_empty());
-        v.clear_cache();
         // An earlier --decrypt got a.md back; b.md in data/ is a different file.
         fs::write(data.join("a.md"), "alpha").unwrap();
         fs::write(data.join("b.md"), "cut off").unwrap();
@@ -589,11 +585,21 @@ pub mod tests {
         let v = quick(&sys, "pw");
         let other = age::x25519::Identity::generate();
         let plain = Zeroizing::new(fs::read(data.join("a.md")).unwrap());
-        assert!(v.store(&data.join("a.md"), "a.md", plain, Some(&other)).is_err());
+        assert!(v.store(&data.join("a.md"), "a.md", &plain, Some(&other)).is_err());
         assert_eq!(fs::read_to_string(data.join("a.md")).unwrap(), "alpha", "plaintext kept");
         assert!(v.scan().is_empty(), "no vaulted copy, no temp file left");
         assert_eq!(fs::read_dir(&v.dir).unwrap().count(), 2, "only the two key files");
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_failed_create_leaves_encryption_off() {
+        let sys = test_dir("create-fail");
+        // A folder where the key file should go makes the key write fail.
+        fs::create_dir_all(dir(&sys).join(KEYS[0])).unwrap();
+        assert!(Vault::create_with(&sys, SecretString::from("pw".to_string()), 10).is_err());
+        assert!(!is_on(&sys), "no keyless vault left behind");
+        let _ = fs::remove_dir_all(sys);
     }
 
     #[test]
