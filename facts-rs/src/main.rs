@@ -381,21 +381,50 @@ fn build_library(root: &Path, system_dir: &Path, engine: &Path) -> Result<String
 /// prepped rag_data folder, then copies it to .system/library/ivf. Uses the GPU when there is one.
 fn build_ivf(system_dir: &Path, engine: &Path, data: &Path, work: &Path) -> Result<String, String> {
     let model = rag::find_model(system_dir)?;
-    let cfg = ivf::Cfg::for_model(&model);
-    const SLOTS: usize = 8; // requests in flight (one engine slot each)
+    let mut cfg = ivf::Cfg::for_model(&model);
+    // Speed settings. None of them changes the result, so they can change between runs of one build.
+    let env = |name: &str, default: usize| -> Result<usize, String> {
+        match std::env::var(name) {
+            Ok(v) => v.trim().parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("{name} must be a positive whole number, not {v:?}")),
+            Err(_) => Ok(default),
+        }
+    };
+    // Defaults measured on an RTX 5070 with Wikipedia (facts-rs/IVF_DESIGN.md): 1,110 chunks/s vs
+    // 800 for one engine with 8 slots and 512-token passes.
+    let engines = env("FACTS_IVF_ENGINES", 4)?; // engine processes sharing the GPU
+    let slots = env("FACTS_IVF_SLOTS", 4)?; // slots per engine (requests each runs at once)
+    let ubatch = env("FACTS_IVF_UBATCH", 2048)?.max(model.ctx); // tokens per GPU pass (>= one chunk)
+    cfg.request = env("FACTS_IVF_REQUEST", cfg.request)?; // texts per request
+    cfg.records_per_step = env("FACTS_IVF_STEP", cfg.records_per_step)?; // prepped chunks per checkpoint
+    if let Ok(n) = std::env::var("FACTS_IVF_STOP_AFTER") {
+        cfg.stop_after_steps = n.trim().parse().ok(); // benchmarking: stop after this many checkpoints
+    }
     println!("  Building the library on disk from {}", data.display());
     println!("  Work folder: {} (Ctrl+C stops; run again to continue)", work.display());
+    println!(
+        "  Engine: {engines} x {slots} slots, {ubatch} tokens per GPU pass, {} texts per request, checkpoint every {} prepped chunks",
+        cfg.request,
+        cfg.records_per_step
+    );
     let mut start = || -> Result<Box<dyn ivf::Embedder>, String> {
-        let ctx = (model.ctx * SLOTS).to_string();
-        let ub = model.ctx.to_string();
-        let extra = ["--embedding", "-b", &ctx, "-ub", &ub, "-np", &SLOTS.to_string()];
-        let mut server = chat::start_server(engine, &model.path, (model.ctx * SLOTS) as u32, "99", &extra)
-            .map_err(|e| format!("could not start the embedding engine: {e}"))?;
-        if let Err(e) = chat::wait_ready(&mut server) {
-            let _ = server.child.kill();
-            return Err(e);
+        let ub = ubatch.to_string();
+        let b = ubatch.max(model.ctx * slots).to_string();
+        let extra = ["--embedding", "-b", &b, "-ub", &ub, "-np", &slots.to_string()];
+        let mut servers = vec![];
+        for _ in 0..engines {
+            let server = chat::start_server(engine, &model.path, (model.ctx * slots) as u32, "99", &extra)
+                .map_err(|e| format!("could not start the embedding engine: {e}"))?;
+            servers.push(server);
         }
-        Ok(Box::new(ivf::ServerEmbedder { server }))
+        for i in 0..servers.len() {
+            if let Err(e) = chat::wait_ready(&mut servers[i]) {
+                for s in &mut servers {
+                    let _ = s.child.kill();
+                }
+                return Err(e);
+            }
+        }
+        Ok(Box::new(ivf::ServerEmbedder { servers, next: Default::default() }))
     };
     match ivf::build(data, work, &ivf::dir(system_dir), &model, &cfg, &mut start)? {
         ivf::Outcome::Done(msg) => Ok(msg),

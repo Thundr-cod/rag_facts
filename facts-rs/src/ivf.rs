@@ -317,13 +317,24 @@ pub trait Embedder: Sync {
     fn tokens(&self, text: &str) -> Result<usize, String>;
 }
 
+/// One or more embedding engines; requests take turns between them. Each engine's main loop is
+/// single-threaded, so one engine can't keep a GPU busy: on an RTX 5070, 4 engines x 4 slots did
+/// ~1,110 chunks/s (GPU ~90% busy) vs ~800 for 1 x 8 (GPU ~65%).
 pub struct ServerEmbedder {
-    pub server: crate::chat::Server,
+    pub servers: Vec<crate::chat::Server>,
+    pub next: std::sync::atomic::AtomicUsize,
+}
+
+impl ServerEmbedder {
+    fn server(&self) -> &crate::chat::Server {
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        &self.servers[i % self.servers.len()]
+    }
 }
 
 impl Embedder for ServerEmbedder {
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
-        rag::embed(&self.server, texts).map_err(|e| {
+        rag::embed(self.server(), texts).map_err(|e| {
             if e.contains("exceed_context_size") || e.contains("too large") {
                 format!("too long: {e}")
             } else {
@@ -332,14 +343,16 @@ impl Embedder for ServerEmbedder {
         })
     }
     fn tokens(&self, text: &str) -> Result<usize, String> {
-        rag::count_tokens(&self.server, text)
+        rag::count_tokens(self.server(), text)
     }
 }
 
 impl Drop for ServerEmbedder {
     fn drop(&mut self) {
-        let _ = self.server.child.kill();
-        let _ = self.server.child.wait();
+        for s in &mut self.servers {
+            let _ = s.child.kill();
+            let _ = s.child.wait();
+        }
     }
 }
 
@@ -368,7 +381,7 @@ impl Cfg {
             target_bytes: target * 4,
             overlap_bytes: target / 10 * 4,
             max_tokens: m.ctx.saturating_sub(4),
-            records_per_step: 512,
+            records_per_step: 2048, // ~5 s of embedding per checkpoint
             request: 64,
             per_list: 1600,
             max_nlist: 65536,

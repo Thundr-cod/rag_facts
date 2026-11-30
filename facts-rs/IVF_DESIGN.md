@@ -161,3 +161,26 @@ the RTX 5070), text ~200 B per chunk on disk. Recall@5 97.2% reading 4 of 17 gro
 questions on distillation, the bowline, tourniquets, granulomas and rescue signals cited the right
 source (scores 0.76-0.85); an off-topic question still pulled two near-misses at 0.52-0.53, so
 `MIN_SCORE` needs re-checking on the full build.
+
+## Embedding speed tuning (2026-11-30)
+
+The first full run went at ~800 chunks/s with the GPU only 65-70% busy (83 of 250 W) while
+llama-server kept one CPU core busy: its main loop is single-threaded, so one engine can't feed the
+GPU. Measured end to end with the build itself on 10,240 Wikipedia records (22,677 chunks):
+
+| Engines x slots | Tokens per GPU pass | Chunks/s | GPU busy |
+| --- | --- | --- | --- |
+| 1 x 8 (old default) | 512 | 792-802 | 65% |
+| 1 x 8 | 2,048 | 947-1,051 | 55-58% |
+| 1 x 16 / 1 x 32 | 4,096-16,384 | 675-836 | 35-46% |
+| 2 x 8 / 3 x 8 / 4 x 8 | 2,048 | 938-975 | 66-73% |
+| **4 x 4 (new default)** | **2,048** | **1,107-1,124** | **89-93%** |
+| 6 x 4 / 8 x 2 | 2,048 | 805-939 | 75-91% |
+
+Returning vectors as base64 instead of JSON numbers made no difference (dropped). Vectors from
+different settings agree to cosine >= 0.99987 (int8 values differ by at most 1), so settings can
+change between runs of one build. With the GPU ~90% busy, the remaining gains would need the GPU
+and a CPU engine together, which needs a pull-based worker pool instead of per-checkpoint batches
+(not done).
+
+Chunks per prepped chunk so far: Appropedia 2.62, Energypedia 3.04, Wikipedia sample 2.21.
