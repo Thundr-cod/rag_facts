@@ -686,12 +686,13 @@ fn summary(p: &Progress, dest: &Path) -> String {
 /// Re-splits one prepped chunk to the target size. Every piece repeats the title (and section)
 /// line so it still says what it's about. Returns (header, pieces).
 fn split(rec: &InRec, cfg: &Cfg) -> (String, Vec<String>) {
-    let mut body = rec.text.as_str();
-    // Drop the prep's own "# doc" / "## section" lines (re-added to every piece below).
-    for _ in 0..2 {
-        let t = body.trim_start();
-        if t.starts_with("# ") || t.starts_with("## ") {
-            body = t.split_once('\n').map_or("", |x| x.1);
+    // Drop the prep's own "# doc" / "## section" lines (re-added to every piece below), and only
+    // those: a page can start with its own '#' lines (Octave or shell comments, Markdown).
+    let mut body = rec.text.trim_start();
+    for (mark, name) in [("# ", rec.doc.trim()), ("## ", rec.section.trim())] {
+        let first = body.split_once('\n').map_or(body, |x| x.0);
+        if !name.is_empty() && first.strip_prefix(mark).is_some_and(|l| l.trim() == name) {
+            body = body.split_once('\n').map_or("", |x| x.1);
         }
     }
     let mut header = format!("# {}\n", rec.doc.trim());
@@ -825,7 +826,12 @@ fn stage_embed(
             }
             let mut pieces = vec![];
             for r in &batch {
-                let (header, bodies) = split(r, cfg);
+                // One odd record must not end a day-long build: a splitter bug skips it, loudly.
+                let Ok((header, bodies)) = std::panic::catch_unwind(|| split(r, cfg)) else {
+                    println!("\n  [WARNING] Skipped {:?} in {unit}: the text splitter failed on it (a facts bug; please report).", r.doc);
+                    bad += 1;
+                    continue;
+                };
                 let pages = match &r.pages {
                     serde_json::Value::String(s) => s.clone(),
                     serde_json::Value::Null => String::new(),
@@ -1375,6 +1381,25 @@ mod tests {
     }
 
     #[test]
+    fn split_keeps_a_pages_own_hash_lines() {
+        // Wikibooks "Linear Algebra/Input-Output Analysis M File": the whole page is one line of
+        // Octave starting with '#'. It was taken for a section heading and dropped, and the empty
+        // rest crashed chunk_text 1.4M chunks into the first full build.
+        let code = format!("# Octave commands for Linear Algebra {}", "a=[1 2; 3 4]; b=[5; 6]; ".repeat(60));
+        let rec = InRec { doc: "LA/M File".into(), section: String::new(), path: String::new(), pages: serde_json::Value::Null, text: format!("# LA/M File\n{code}") };
+        let (header, pieces) = split(&rec, &cfg());
+        assert_eq!(header, "# LA/M File\n");
+        assert!(pieces[0].starts_with("# Octave commands"), "{:?}", pieces[0]);
+        assert!(pieces.len() > 1);
+        // A section line is dropped only when it is this record's section.
+        let rec = InRec { section: "Usage".into(), text: "# LA/M File\n## Usage\n# not a heading\nbody".into(), ..rec };
+        assert_eq!(split(&rec, &cfg()).1, vec!["# not a heading\nbody"]);
+        // Nothing but the title: no pieces, no crash.
+        let rec = InRec { section: String::new(), text: "# LA/M File".into(), ..rec };
+        assert!(split(&rec, &cfg()).1.is_empty());
+    }
+
+    #[test]
     fn builds_searches_and_resumes_to_the_same_index() {
         let (data, root) = (tmp("data"), tmp("root"));
         make_data(&data);
@@ -1443,6 +1468,63 @@ mod tests {
         assert!(err.contains("built with fake.gguf") && err.contains("found other.gguf"), "{err}");
         let _ = fs::remove_dir_all(&data);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Dry run of the splitter over a whole rag_data (no embedding): any record that panics, and
+    /// the exact chunk count per source. FACTS_SPLIT_DATA=<rag_data> cargo test --release
+    /// split_all -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn split_all() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        let data = PathBuf::from(std::env::var("FACTS_SPLIT_DATA").expect("set FACTS_SPLIT_DATA"));
+        let (_, sources, units) = read_sources(&data).unwrap();
+        let c = Cfg::for_model(&EmbedModel { path: "x".into(), name: "x".into(), bytes: 1, ctx: 512, dim: 1 });
+        let next = AtomicUsize::new(0);
+        let totals = Mutex::new(std::collections::BTreeMap::<String, (u64, u64, u64)>::new()); // records, chunks, bytes
+        let failed = Mutex::new(vec![]);
+        std::thread::scope(|s| {
+            for _ in 0..threads() {
+                s.spawn(|| loop {
+                    let u = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((unit, _)) = units.get(u) else { break };
+                    let (mut recs, mut chunks, mut bytes) = (0u64, 0u64, 0u64);
+                    for (i, line) in open_unit(&data, unit).unwrap().lines().enumerate() {
+                        let line = line.unwrap();
+                        recs += 1;
+                        let Ok(r) = serde_json::from_str::<InRec>(&line) else { continue };
+                        match std::panic::catch_unwind(|| split(&r, &c)) {
+                            Ok((h, p)) => {
+                                chunks += p.len() as u64;
+                                bytes += p.iter().map(|x| (h.len() + x.len()) as u64).sum::<u64>();
+                            }
+                            Err(_) => failed.lock().unwrap().push(format!("{unit} line {}: {:?}", i + 1, r.doc)),
+                        }
+                    }
+                    let src = unit.split('/').next().unwrap().to_string();
+                    let mut t = totals.lock().unwrap();
+                    let e = t.entry(src).or_default();
+                    e.0 += recs;
+                    e.1 += chunks;
+                    e.2 += bytes;
+                });
+            }
+        });
+        let (mut r, mut ch, mut b) = (0, 0, 0);
+        for s in &sources {
+            if let Some(&(recs, chunks, bytes)) = totals.lock().unwrap().get(&s.name) {
+                println!("{:42} {recs:>9} records -> {chunks:>10} chunks ({:.2}x, {:.1} GB text)", s.name, chunks as f64 / recs.max(1) as f64, bytes as f64 / 1e9);
+                (r, ch, b) = (r + recs, ch + chunks, b + bytes);
+            }
+        }
+        println!("TOTAL {r} records -> {ch} chunks ({:.2}x), {:.1} GB of chunk text", ch as f64 / r as f64, b as f64 / 1e9);
+        let failed = failed.into_inner().unwrap();
+        println!("splitter failures: {}", failed.len());
+        for f in failed.iter().take(20) {
+            println!("  {f}");
+        }
+        assert!(failed.is_empty());
     }
 
     #[test]

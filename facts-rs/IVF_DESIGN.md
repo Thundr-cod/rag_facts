@@ -147,7 +147,7 @@ Options 2-6 stay listed here in case this needs revisiting.
 
 - `MIN_SCORE` (0.52) needs re-checking with 50M chunks: more near-misses will clear it. Also check
   that the user's `data/` documents still win when they are the better match.
-- The three LibreTexts sources came out of prep nearly empty (0-31 chunks); worth re-prepping.
+- The manifest lists the three LibreTexts sources as nearly empty (0-31 chunks), but their part files hold 68k, 265k and 115k records (the manifest stats are wrong, the data is fine).
 - Wikipedia and most sources are CC BY-SA: a shipped drive needs attribution/licence notes.
 - Unit tests build a tiny IVF (small dim, synthetic vectors) end to end; the real build is checked
   by stage 6 plus a chat check: 5-10 questions whose answers are in known
@@ -184,3 +184,7 @@ and a CPU engine together, which needs a pull-based worker pool instead of per-c
 (not done).
 
 Chunks per prepped chunk so far: Appropedia 2.62, Energypedia 3.04, Wikipedia sample 2.21.
+
+Exact count from a dry run of the splitter over all 26,576,047 prepped chunks (no embedding,
+19 s): **58,290,632 chunks**, 41.2 GB of chunk text (Wikipedia 53.6M, 2.18x). Splitting dense
+pieces by token count while embedding adds a few percent (Energypedia: 2.66x dry, 3.04x built).

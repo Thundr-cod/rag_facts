@@ -508,6 +508,9 @@ fn cuts(text: &str, max_gap: usize) -> Vec<usize> {
 /// Splits text into chunks of at most `target` bytes, breaking at paragraphs and headings where
 /// possible, each chunk repeating about `overlap` bytes of the previous one. Returns (offset, text).
 pub fn chunk_text(text: &str, target: usize, overlap: usize) -> Vec<(usize, &str)> {
+    if text.is_empty() {
+        return vec![]; // no cut after 0 to end a chunk at (an empty .txt, an empty page)
+    }
     let overlap = overlap.min(target / 2);
     let cuts = cuts(text, target - overlap);
     let mut out = vec![];
@@ -1080,6 +1083,7 @@ mod tests {
     fn short_text_is_one_chunk() {
         assert_eq!(chunk_text("  hello world \n", 100, 10), vec![(2, "hello world")]);
         assert!(chunk_text("   \n\n ", 100, 10).is_empty());
+        assert!(chunk_text("", 100, 10).is_empty());
     }
 
     #[test]
