@@ -20,6 +20,10 @@ pub struct Server {
     pub child: Child,
     base: String,
     key: String,
+    // One connection pool for every request to this server. A new connection per request leaves
+    // each port waiting ~2 min after it closes; a long --build-ivf run used up all of Windows'
+    // 16k ports that way (os error 10048).
+    agent: ureq::Agent,
 }
 
 /// Random enough for a local API key: RandomState is seeded from the OS per process.
@@ -53,7 +57,8 @@ pub fn start_server(engine_dir: &Path, model: &Path, ctx: u32, ngl: &str, extra:
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    Ok(Server { child, base: format!("http://127.0.0.1:{port}"), key })
+    let agent = ureq::AgentBuilder::new().max_idle_connections_per_host(32).build();
+    Ok(Server { child, base: format!("http://127.0.0.1:{port}"), key, agent })
 }
 
 /// Waits until the model is loaded (/health returns 200) or the server dies.
@@ -63,7 +68,7 @@ pub fn wait_ready(server: &mut Server) -> Result<(), String> {
         if let Ok(Some(status)) = server.child.try_wait() {
             return Err(format!("The AI engine stopped while loading the model ({status})."));
         }
-        if ureq::get(&format!("{}/health", server.base)).call().is_ok() {
+        if server.agent.get(&format!("{}/health", server.base)).call().is_ok() {
             return Ok(());
         }
         sleep(Duration::from_millis(500));
@@ -92,7 +97,7 @@ enum Fail {
 }
 
 fn send(server: &Server, body: &Value) -> Result<ureq::Response, Fail> {
-    match ureq::post(&format!("{}/v1/chat/completions", server.base))
+    match server.agent.post(&format!("{}/v1/chat/completions", server.base))
         .set("Authorization", &format!("Bearer {}", server.key))
         .send_json(body)
     {
@@ -107,7 +112,7 @@ fn send(server: &Server, body: &Value) -> Result<ureq::Response, Fail> {
 
 /// POSTs JSON to the server with this launch's key and returns the JSON reply.
 pub fn post(server: &Server, path: &str, body: &Value) -> Result<Value, String> {
-    ureq::post(&format!("{}{path}", server.base))
+    server.agent.post(&format!("{}{path}", server.base))
         .set("Authorization", &format!("Bearer {}", server.key))
         .send_json(body)
         .map_err(|e| match e {

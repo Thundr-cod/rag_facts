@@ -716,17 +716,28 @@ fn embed_request(emb: &dyn Embedder, pieces: Vec<Piece>, cfg: &Cfg) -> Result<Em
             Ok(pieces.into_iter().zip(texts).zip(rows).map(|((p, t), v)| (TextRec { text: t, ..p.rec }, v)).collect())
         }
         Err(e) if e.starts_with("too long") => {
-            let mut out = vec![];
-            for p in pieces {
+            // Count each piece once; split only the ones over the limit, then embed the request
+            // again in one go (not one request per piece: dense tables make this common).
+            let mut recs = vec![];
+            for (p, text) in pieces.into_iter().zip(texts) {
+                if retry(|| emb.tokens(&text))? <= cfg.max_tokens {
+                    recs.push(TextRec { text, ..p.rec });
+                    continue;
+                }
                 let head = retry(|| emb.tokens(&p.header))?;
                 let limit = cfg.max_tokens.saturating_sub(head).max(16);
                 let mut parts = vec![];
                 rag::fit_tokens(0, &p.body, limit, &mut |t| retry(|| emb.tokens(t)), &mut parts)?;
-                for (_, body) in parts {
-                    let text = format!("{}{body}", p.header);
-                    let v = retry(|| emb.embed(std::slice::from_ref(&text)))?.pop().ok_or("the embedding engine returned no vector")?;
-                    out.push((TextRec { text, ..p.rec.clone() }, v));
+                recs.extend(parts.into_iter().map(|(_, body)| TextRec { text: format!("{}{body}", p.header), ..p.rec.clone() }));
+            }
+            let mut out = vec![];
+            for group in recs.chunks(cfg.request) {
+                let texts: Vec<String> = group.iter().map(|r| r.text.clone()).collect();
+                let rows = retry(|| emb.embed(&texts))?;
+                if rows.len() != texts.len() {
+                    return Err(format!("the embedding engine returned {} vectors for {} texts", rows.len(), texts.len()));
                 }
+                out.extend(group.iter().cloned().zip(rows));
             }
             Ok(out)
         }
