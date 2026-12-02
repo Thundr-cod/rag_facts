@@ -1,6 +1,7 @@
 //! Model picker (port of pick-model.ps1 + bench-decide.ps1).
-//! Keeps every .gguf in .system that fits this PC's memory, benchmarks a few (biggest first,
-//! GPU vs CPU) and picks the biggest one that runs at MIN_TPS or faster. The pick is cached per
+//! Keeps every .gguf in .system that fits this PC's memory, benchmarks them biggest first (GPU vs
+//! CPU, ~30-90 s each), skipping the ones a too-slow result shows can't be fast enough either, and
+//! picks the biggest one that runs at MIN_TPS or faster. The pick is cached per
 //! computer and per set of model files in .system/.model-choice-<PC id>.txt (same contents as the
 //! PowerShell picker's cache; its host-named file is renamed to the id on first use).
 
@@ -11,7 +12,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MIN_TPS: f64 = 5.0; // below this, chat is slower than reading speed
-const MAX_CANDIDATES: usize = 3; // each benchmark takes ~30-90 s
 
 pub struct Model {
     pub name: String,
@@ -54,17 +54,24 @@ pub fn need_gb(file_gb: f64, ctx: u32) -> f64 {
     file_gb + (ctx as f64 / 1024.0) * 0.14 * (file_gb / 4.5) + 0.5
 }
 
-/// Models that fit, biggest first. If more fit than we bench, keep the biggest few plus the
-/// smallest, so a "too slow" failure means even the smallest one is too slow.
-pub fn select_candidates(models: &[Model], budget_gb: f64, ctx: u32, max: usize) -> Vec<&Model> {
+/// Models that fit, biggest first.
+pub fn select_candidates(models: &[Model], budget_gb: f64, ctx: u32) -> Vec<&Model> {
     let mut fit: Vec<&Model> = models.iter().filter(|m| need_gb(m.gb, ctx) <= budget_gb).collect();
     fit.sort_by(|a, b| b.gb.total_cmp(&a.gb));
-    if fit.len() > max {
-        let smallest = fit[fit.len() - 1];
-        fit.truncate(max - 1);
-        fit.push(smallest);
-    }
     fit
+}
+
+/// After a model of `slow_gb` ran at `tps` (below MIN_TPS), drop the untested models that can't
+/// reach MIN_TPS either. Generation speed is bound by memory reads, so it scales about with
+/// 1 / file size. The guess gets 20% slack, and the smallest model smaller than the slow one is
+/// always kept: a smaller model may fit the GPU whole where the slow one spilled into RAM, and a
+/// "too slow" failure should mean the smallest one was measured too slow.
+pub fn prune_after_slow<'a>(rest: &[&'a Model], slow_gb: f64, tps: f64) -> Vec<&'a Model> {
+    let smallest = rest.iter().filter(|m| m.gb < slow_gb).min_by(|a, b| a.gb.total_cmp(&b.gb));
+    rest.iter()
+        .filter(|m| tps * slow_gb / m.gb >= MIN_TPS * 0.8 || smallest.is_some_and(|s| std::ptr::eq(*s, **m)))
+        .copied()
+        .collect()
 }
 
 /// Token-generation speed from llama-bench's table: the row with a `tgNN` cell, last number on it.
@@ -215,7 +222,7 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
         }
     }
 
-    let mut cands = select_candidates(&models, budget, ctx, MAX_CANDIDATES);
+    let mut cands = select_candidates(&models, budget, ctx);
     if prefer_small {
         cands.reverse();
     }
@@ -234,7 +241,9 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
     }
 
     let mut fastest: Option<(&str, f64)> = None;
-    for m in &cands {
+    let mut queue = cands.clone();
+    while !queue.is_empty() {
+        let m = queue.remove(0);
         println!("  Testing {} ({:.1} GB)...", m.name, m.gb);
         let Some((device, tps, other)) = decide(bench(&bench_exe, &m.path, "99"), bench(&bench_exe, &m.path, "0")) else {
             continue;
@@ -250,6 +259,7 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
         if fastest.is_none_or(|(_, f)| tps > f) {
             fastest = Some((&m.name, tps));
         }
+        queue = prune_after_slow(&queue, m.gb, tps);
     }
 
     match fastest {
@@ -285,10 +295,24 @@ mod tests {
     #[test]
     fn candidates() {
         let ms = [m("tiny", 1.0), m("small", 2.5), m("mid", 4.5), m("big", 8.0), m("huge", 40.0)];
-        assert_eq!(names(select_candidates(&ms, 16.0, 8192, 3)), "big,mid,tiny"); // 4 fit: 2 biggest + smallest
-        assert_eq!(names(select_candidates(&ms, 7.0, 8192, 3)), "mid,small,tiny"); // 3 fit: all
-        assert_eq!(names(select_candidates(&ms, 16.0, 8192, 2)), "big,tiny");
-        assert!(select_candidates(&ms, 1.0, 8192, 3).is_empty()); // nothing fits -> fail out
+        assert_eq!(names(select_candidates(&ms, 16.0, 8192)), "big,mid,small,tiny"); // all that fit, biggest first
+        assert_eq!(names(select_candidates(&ms, 7.0, 8192)), "mid,small,tiny");
+        assert!(select_candidates(&ms, 1.0, 8192).is_empty()); // nothing fits -> fail out
+    }
+
+    #[test]
+    fn slow_result_skips_models_that_cant_make_it() {
+        // This drive's set: 4B Q8, 4B Q4, 2B Q4, 0.8B Q8.
+        let (q4, b2, b08) = (m("4b-q4", 2.52), m("2b", 1.18), m("0.8b", 0.76));
+        let rest = [&q4, &b2, &b08];
+        // CPU laptop: 4B Q8 at 3 t/s predicts 4B Q4 ~5, 2B ~10.6: all still worth testing.
+        assert_eq!(names(prune_after_slow(&rest, 4.17, 3.0)), "4b-q4,2b,0.8b");
+        // Slow PC: 4B Q8 at 1.3 t/s. 4B Q4 (~2.2) is skipped; the 2B (~4.6) is still tried.
+        assert_eq!(names(prune_after_slow(&rest, 4.17, 1.3)), "2b,0.8b");
+        // Hopeless: only the smallest is kept, so the failure is measured, not guessed.
+        assert_eq!(names(prune_after_slow(&rest, 4.17, 0.3)), "0.8b");
+        // Smallest-first order (Intel Macs): bigger models are never kept just for being smallest.
+        assert!(prune_after_slow(&[&b2, &q4], 0.76, 2.0).is_empty());
     }
 
     #[test]

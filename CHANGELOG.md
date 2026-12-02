@@ -18,6 +18,7 @@ For setup help see [README.md](README.md).
 - **Engine errors keep their reason** (e.g. an input over the embedding model's limit) instead of only the HTTP status.
 - **New `ivf` build profile** (`cargo build --profile ivf`, opt-level 3) for the drive builder; the shipped launcher stays size-optimised. New direct dependency `flate2` (already used through pdf-extract; nothing new downloaded).
 - Design, measurements and decisions: `facts-rs/IVF_DESIGN.md`.
+- **The model picker no longer skips middle-sized models.** It benchmarked at most 3 (the 2 biggest that fit plus the smallest), so with 4+ models a slow PC could miss one in between that would have run fine and fall to the smallest. Now it tests biggest first and, after a too-slow result, skips only the models that can't be fast enough either (speed scales about with 1 / file size, with 20% slack); the smallest is always measured before giving up.
 
 ## facts 0.0.6 — Review fixes (unreleased)
 
