@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 use crate::chat::{self, Server};
 use crate::ivf;
 use crate::model_header;
+use crate::rerank::Reranker;
 use crate::vault::{self, Plain, Unlock, Vault};
 
 const FORMAT_VERSION: u32 = 2; // 2: page per chunk, skipped files
@@ -28,6 +29,10 @@ const CHUNKER_VERSION: u32 = 1;
 const PREFERRED_MODEL: &str = "bge-small-en-v1.5";
 pub const MIN_RAM_GB: f64 = 7.0; // "8 GB" machines report ~7.7 GB
 const TOP_K: usize = 5;
+// Candidates for the reranker. GPU: 20 per search (a follow-up searches twice), all scored in
+// about a second. CPU: 8 in all (20 took 8 s on a Ryzen desktop with the Q4 model).
+const RERANK_CANDIDATES_GPU: usize = 20;
+const RERANK_CANDIDATES_CPU: usize = 8;
 // Cosine; below this a chunk is treated as unrelated. Tuned on bge-small-en-v1.5 (with its query
 // prefix): unrelated questions scored up to 0.48, real matches 0.56 and up (M3, .txt/.md). Re-checked
 // in M4 with a browser-printed PDF: matches 0.61-0.88, unrelated questions and near-misses up to 0.51.
@@ -690,12 +695,14 @@ pub struct Rag {
     vault: Option<Vault>, // Some when encryption is on: documents are read from .system/vault
     user_docs: bool, // false: only the library is indexed this launch
     shelf: Option<ivf::Shelf>, // the library on disk (.system/library/ivf), if installed and usable
+    pub reranker: Option<Reranker>, // orders the candidates and drops unrelated ones, when running
 }
 
 /// One excerpt found for a question.
 #[derive(Clone, Debug)]
 pub struct Hit {
-    pub score: f32,
+    pub score: f32,               // embedding match (cosine)
+    pub relevance: Option<f32>,   // the reranker's 0-1 score, when it ran
     pub label: String, // `notes.md`, `library/guide.pdf p.2`, `Wikipedia: Treaty of Ghent § Terms`
     pub text: String,
 }
@@ -874,6 +881,79 @@ fn read_retrying(
 
 /// The best TOP_K chunks from the user's index and the library together: (chunk number, score),
 /// best first. Chunk numbers count the user's chunks first, then the library's.
+/// Brand names of common medicines and their generic names. The library (WHO books, Wikipedia,
+/// MDWiki) uses generic names, and the reranker barely links "tylenol" to a paracetamol dosing page
+/// (0.10) until the generic name is in the question (0.82).
+const BRANDS: &[(&str, &str)] = &[
+    ("tylenol", "acetaminophen, paracetamol"),
+    ("panadol", "paracetamol, acetaminophen"),
+    ("calpol", "paracetamol, acetaminophen"),
+    ("advil", "ibuprofen"),
+    ("motrin", "ibuprofen"),
+    ("nurofen", "ibuprofen"),
+    ("aleve", "naproxen"),
+    ("benadryl", "diphenhydramine"),
+    ("claritin", "loratadine"),
+    ("zyrtec", "cetirizine"),
+    ("sudafed", "pseudoephedrine"),
+    ("imodium", "loperamide"),
+    ("pepto", "bismuth subsalicylate"),
+    ("tums", "calcium carbonate"),
+    ("pepcid", "famotidine"),
+    ("prilosec", "omeprazole"),
+    ("neosporin", "antibiotic ointment, bacitracin, neomycin"),
+    ("epipen", "epinephrine, adrenaline"),
+    ("narcan", "naloxone"),
+    ("dramamine", "dimenhydrinate"),
+    ("mucinex", "guaifenesin"),
+    ("robitussin", "dextromethorphan, guaifenesin"),
+];
+
+/// The question with each medicine brand name followed by its generic name in brackets.
+fn expand_brands(question: &str) -> String {
+    let mut out = String::with_capacity(question.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        out.push_str(word);
+        let w = word.to_lowercase();
+        let base = w.strip_suffix("'s").unwrap_or(&w);
+        if let Some((_, generic)) = BRANDS.iter().find(|(b, _)| *b == base) {
+            out.push_str(&format!(" ({generic})"));
+        }
+        word.clear();
+    };
+    for c in question.chars() {
+        if c.is_alphanumeric() || c == '\'' || c == '-' {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// The text of an excerpt without its "# title / ## section" lines, whitespace evened out: the
+/// same page often sits in two sources (Wikipedia and MDWiki, one PDF in two collections), and
+/// textbooks repeat one exercise in many chapters.
+fn body_key(text: &str) -> String {
+    let mut lines = text.lines().peekable();
+    for _ in 0..2 {
+        if lines.peek().is_some_and(|l| l.starts_with("# ") || l.starts_with("## ")) {
+            lines.next();
+        }
+    }
+    let flat: Vec<&str> = lines.flat_map(str::split_whitespace).collect();
+    flat.join(" ").chars().take(300).collect()
+}
+
+/// Keeps the first (best) of excerpts with the same text.
+fn dedupe(hits: Vec<Hit>) -> Vec<Hit> {
+    let mut seen = std::collections::HashSet::new();
+    hits.into_iter().filter(|h| seen.insert(body_key(&h.text))).collect()
+}
+
 fn best(user: &Index, library: &Index, dim: usize, q: &[f32], min: f32) -> Vec<(usize, f32)> {
     let n = user.chunks.len();
     let mut hits = top_k(&user.vectors, dim, q, TOP_K, min);
@@ -919,7 +999,7 @@ impl Rag {
                 None
             }
         };
-        let mut rag = Rag { server, model, index, library: lib, root: root.into(), system_dir: system_dir.into(), persist, vault, user_docs, shelf };
+        let mut rag = Rag { server, model, index, library: lib, root: root.into(), system_dir: system_dir.into(), persist, vault, user_docs, shelf, reranker: None };
         match rag.refresh(files, library) {
             Ok(_) => Ok(rag),
             Err(e) if !rag.index.chunks.is_empty() || !rag.library.chunks.is_empty() || rag.shelf.is_some() => {
@@ -1020,6 +1100,9 @@ impl Rag {
         if let Some(s) = &self.shelf {
             lines.push(format!("Library on disk: {} chunks from {} sources (built in)", s.meta.chunks, s.meta.sources.len()));
         }
+        if let Some(r) = &self.reranker {
+            lines.push(format!("Reranker: {} ({})", r.name, r.device.label()));
+        }
         let (dir, place) = if self.vault.is_some() { ("", " in the vault") } else { ("data/", "") };
         for (f, why) in &self.index.skipped {
             lines.push(format!("[WARNING] Skipped {dir}{}{place}: {why}", self.index.files[*f as usize].path));
@@ -1043,31 +1126,77 @@ impl Rag {
             }
             format!("{}{}", self.model.query_prefix(), &s[..end])
         };
+        let (question, previous) = (expand_brands(question), previous.filter(|p| !p.trim().is_empty()).map(expand_brands));
+        let (question, previous) = (question.as_str(), previous.as_deref());
         let mut texts = vec![clip(question)];
-        if let Some(p) = previous.filter(|p| !p.trim().is_empty()) {
+        if let Some(p) = previous {
             texts.push(clip(&format!("{question}\n{p}")));
         }
+        // With the reranker, more candidates: it picks the best and drops the unrelated.
+        let rr = self.reranker.as_ref().filter(|r| r.on());
+        let k = match rr {
+            Some(r) if r.device == crate::picker::Device::Gpu => RERANK_CANDIDATES_GPU,
+            Some(_) => RERANK_CANDIDATES_CPU,
+            None => TOP_K,
+        };
         let min = min_score();
         let mut hits = vec![];
         for q in embed(&self.server, &texts)? {
-            hits.extend(self.search_one(&q, min));
+            hits.extend(self.search_one(&q, min, k));
         }
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        let mut uniq: Vec<Hit> = vec![];
-        for h in hits {
-            if !uniq.iter().any(|u| u.label == h.label && u.text == h.text) {
-                uniq.push(h);
+        let mut hits = dedupe(hits);
+        if let Some(r) = rr {
+            let gpu = r.device == crate::picker::Device::Gpu;
+            if !gpu {
+                hits.truncate(RERANK_CANDIDATES_CPU); // ~0.4 s per excerpt on a fast desktop CPU
+            }
+            let docs: Vec<String> = hits.iter().map(|h| h.text.clone()).collect();
+            // On a GPU: the question alone, and with the previous one for a follow-up; an excerpt
+            // counts by whichever reading it answers better. On a CPU, one pass with both.
+            let both = previous.map(|p| format!("{p}\n{question}"));
+            let queries: Vec<String> = match (gpu, both) {
+                (true, Some(b)) => vec![question.to_string(), b],
+                (false, Some(b)) => vec![b],
+                (_, None) => vec![question.to_string()],
+            };
+            let mut best: Option<Vec<f32>> = None;
+            for q in queries {
+                let Some(s) = r.scores(&q, &docs) else { break };
+                best = Some(match best {
+                    None => s,
+                    Some(b) => b.iter().zip(&s).map(|(a, b)| a.max(*b)).collect(),
+                });
+            }
+            if let Some(scores) = best {
+                for (h, s) in hits.iter_mut().zip(scores) {
+                    h.relevance = Some(s);
+                }
+                let cut = crate::rerank::min_relevance();
+                hits.retain(|h| h.relevance.is_some_and(|s| s >= cut));
+                hits.sort_by(|a, b| b.relevance.unwrap_or(0.0).total_cmp(&a.relevance.unwrap_or(0.0)));
             }
         }
-        uniq.truncate(TOP_K);
-        Ok(uniq)
+        hits.truncate(TOP_K);
+        Ok(hits)
+    }
+
+    /// Stops the embedding engine and the reranker.
+    pub fn stop(&mut self) {
+        let mut servers = vec![&mut self.server];
+        servers.extend(self.reranker.as_mut().map(|r| &mut r.server));
+        for s in servers {
+            let _ = s.child.kill();
+            let _ = s.child.wait();
+        }
     }
 
     /// The source names behind the library, for /library: built-in files, then the library on disk.
     pub fn library_sources(&self) -> Vec<String> {
         let mut out: Vec<String> = self.library.files.iter().map(|f| format!("library/{}", f.path)).collect();
         if let Some(s) = &self.shelf {
-            out.extend(s.meta.sources.iter().map(|src| src.title.clone()));
+            // A source of loose PDFs is cited by file name (library/...), so name it that way.
+            out.extend(s.meta.sources.iter().map(|src| if src.pdf { "PDF documents (cited as library/...)".to_string() } else { src.title.clone() }));
         }
         out
     }
@@ -1079,18 +1208,18 @@ impl Rag {
     }
 
     /// Best excerpts for one query vector, best first.
-    fn search_one(&self, q: &[f32], min: f32) -> Vec<Hit> {
+    fn search_one(&self, q: &[f32], min: f32, k: usize) -> Vec<Hit> {
         let mut hits: Vec<Hit> = best(&self.index, &self.library, self.model.dim, q, min)
             .into_iter()
             .map(|(c, score)| {
                 let (index, i, _) = locate(&self.index, &self.library, c);
-                Hit { score, label: label(&self.index, &self.library, c), text: index.chunks[i].text.clone() }
+                Hit { score, relevance: None, label: label(&self.index, &self.library, c), text: index.chunks[i].text.clone() }
             })
             .collect();
         if let Some(shelf) = &self.shelf {
-            let found = shelf.search(q, TOP_K, min).and_then(|ids| {
+            let found = shelf.search(q, k, min).and_then(|ids| {
                 ids.into_iter()
-                    .map(|(id, score)| shelf.chunk(id).map(|r| Hit { score, label: shelf.label(&r), text: r.text }))
+                    .map(|(id, score)| shelf.chunk(id).map(|r| Hit { score, relevance: None, label: shelf.label(&r), text: r.text }))
                     .collect::<std::io::Result<Vec<Hit>>>()
             });
             match found {
@@ -1120,6 +1249,30 @@ impl Rag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brand_names_get_their_generic_name() {
+        assert_eq!(expand_brands("how much Tylenol can I give?"), "how much Tylenol (acetaminophen, paracetamol) can I give?");
+        assert_eq!(expand_brands("children's tylenol"), "children's tylenol (acetaminophen, paracetamol)");
+        assert_eq!(expand_brands("advil's dose"), "advil's (ibuprofen) dose");
+        assert_eq!(expand_brands("tylenolx and stums"), "tylenolx and stums", "whole words only");
+        assert_eq!(expand_brands(""), "");
+    }
+
+    #[test]
+    fn duplicate_excerpts_are_dropped() {
+        let hit = |label: &str, text: &str| Hit { score: 0.7, relevance: None, label: label.into(), text: text.into() };
+        let hits = vec![
+            hit("Wikipedia: Aspirin", "# Aspirin\n## Dose\nTake  one\ntablet."),
+            hit("MDWiki: Aspirin", "# Aspirin\n## Dose\nTake one tablet."),
+            hit("Maths: 7.7E", "# 7.7E: Exercises\n## Example 41\nSolve q/2 = 4."),
+            hit("Maths: 2.6E", "# 2.6E: Exercises\n## Example 41\nSolve q/2 = 4."),
+            hit("Wikipedia: Aspirin", "# Aspirin\n## History\nFirst made in 1897."),
+            hit("notes.md", "# my own heading\nTake two tablets."),
+        ];
+        let labels: Vec<String> = dedupe(hits).into_iter().map(|h| h.label).collect();
+        assert_eq!(labels, ["Wikipedia: Aspirin", "Maths: 7.7E", "Wikipedia: Aspirin", "notes.md"]);
+    }
 
     fn words(n: usize) -> String {
         (0..n).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ")

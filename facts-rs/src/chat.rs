@@ -151,15 +151,27 @@ fn ask(server: &Server, messages: &[Value]) -> Result<(String, Option<u64>), Fai
 const FULL_AT: f64 = 0.75;
 const HANDOFF: &str = "Write a handoff of our conversation so far, so it can continue in a fresh chat: what the user wants, the facts, names, numbers and decisions that matter, and open questions. Short plain notes, at most 250 words. Don't answer anything new.";
 
+/// The system prompt, with what the library holds so the model can answer questions about it.
+fn system_prompt(rag: Option<&Rag>) -> String {
+    let sources = rag.map(Rag::library_sources).unwrap_or_default();
+    if sources.is_empty() {
+        return SYSTEM_PROMPT.to_string();
+    }
+    format!(
+        "{SYSTEM_PROMPT}\n\nYou run offline from a USB drive (facts.) with a built-in library that is searched for each question; matching excerpts come with the question. The library holds: {}. The user's own documents in the data/ folder are searched too. Typing /library lists the library, /sources shows the excerpts behind the last answer, and /help lists all commands.",
+        sources.join(", ")
+    )
+}
+
 /// The system message for a chat that continues from a handoff.
-fn system_with(handoff: &str) -> Value {
-    json!({ "role": "system", "content": format!("{SYSTEM_PROMPT}\n\nThis chat continues an earlier one. The handoff from it:\n{handoff}") })
+fn system_with(system: &str, handoff: &str) -> Value {
+    json!({ "role": "system", "content": format!("{system}\n\nThis chat continues an earlier one. The handoff from it:\n{handoff}") })
 }
 
 /// Replaces the conversation with a handoff the model writes from it (memory only, like the rest).
 /// If even that request is too long, the oldest exchanges are dropped until it fits. False if
 /// there's nothing to hand off or the model gave no handoff.
-fn hand_off(server: &Server, messages: &mut Vec<Value>) -> bool {
+fn hand_off(server: &Server, system: &str, messages: &mut Vec<Value>) -> bool {
     loop {
         if messages.len() <= 1 {
             return false;
@@ -173,7 +185,7 @@ fn hand_off(server: &Server, messages: &mut Vec<Value>) -> bool {
                 let Some(text) = v["choices"][0]["message"]["content"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
                     return false;
                 };
-                *messages = vec![system_with(text)];
+                *messages = vec![system_with(system, text)];
                 return true;
             }
             Err(Fail::TooLong) => drop_oldest(messages),
@@ -264,7 +276,8 @@ pub fn preview(text: &str, max: usize) -> String {
 
 /// `ctx` is the model's memory (context size) in tokens.
 pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
-    let mut messages = vec![json!({ "role": "system", "content": SYSTEM_PROMPT })];
+    let system = system_prompt(rag.as_deref());
+    let mut messages = vec![json!({ "role": "system", "content": system })];
     let stdin = io::stdin();
     let mut rag_on = true;
     let mut last: Vec<Hit> = vec![]; // excerpts behind the last answer, for /sources
@@ -319,7 +332,10 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
                     println!("  The last answer used no excerpts (from your documents or the library).\n");
                 }
                 for (n, h) in last.iter().enumerate() {
-                    println!("  [{}] {}  (score {:.2})", n + 1, h.label, h.score);
+                    match h.relevance {
+                        Some(r) => println!("  [{}] {}  (relevance {:.2}, match {:.2})", n + 1, h.label, r, h.score),
+                        None => println!("  [{}] {}  (match {:.2})", n + 1, h.label, h.score),
+                    }
                     println!("      {}", preview(&h.text, 150));
                 }
                 if !last.is_empty() {
@@ -357,7 +373,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
         let mut result = ask(server, &turn(&messages));
         if result == Err(Fail::TooLong) {
             println!("  (The chat is too long for the model's memory. Summarizing it so it can go on...)");
-            if hand_off(server, &mut messages) {
+            if hand_off(server, &system, &mut messages) {
                 println!("  (Earlier messages were summarized. /clear starts fresh.)\n");
                 result = ask(server, &turn(&messages));
             }
@@ -389,7 +405,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
                 messages.push(json!({ "role": "assistant", "content": answer }));
                 if used.is_some_and(|u| u as f64 > ctx as f64 * FULL_AT) {
                     println!("  (The chat is filling the model's memory. Summarizing it so it can go on...)");
-                    if hand_off(server, &mut messages) {
+                    if hand_off(server, &system, &mut messages) {
                         println!("  (Earlier messages were summarized. /clear starts fresh.)\n");
                     } else {
                         println!("  (Could not summarize. If the chat gets too long, /clear starts fresh.)\n");
@@ -450,7 +466,7 @@ mod tests {
         drop_oldest(&mut msgs);
         drop_oldest(&mut msgs);
         assert_eq!(msgs.len(), 1, "the system prompt always stays");
-        assert!(system_with("goal: X").to_string().contains("goal: X"));
+        assert!(system_with(SYSTEM_PROMPT, "goal: X").to_string().contains("goal: X"));
     }
 
     /// Needs the drive's engine and a chat model in ../.system (not in CI):
@@ -474,7 +490,7 @@ mod tests {
         let mut turn = msgs.clone();
         turn.push(m("user", "And tomorrow?".into()));
         let too_long = send(&server, &json!({ "messages": turn, "max_tokens": 5 })).err();
-        if too_long != Some(Fail::TooLong) || !hand_off(&server, &mut msgs) {
+        if too_long != Some(Fail::TooLong) || !hand_off(&server, SYSTEM_PROMPT, &mut msgs) {
             let _ = server.child.kill();
             panic!("no handoff ({too_long:?})");
         }

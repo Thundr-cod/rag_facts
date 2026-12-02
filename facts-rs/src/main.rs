@@ -6,6 +6,7 @@ mod ivf;
 mod model_header;
 mod picker;
 mod rag;
+mod rerank;
 mod vault;
 
 use std::fs;
@@ -262,7 +263,7 @@ fn main() {
     };
     // The embedding server runs next to the chat model, so its memory comes off the budget.
     let budget = match &rag_plan {
-        rag::Plan::On(docs) => budget - docs.model.need_gb(),
+        rag::Plan::On(docs) => budget - docs.model.need_gb() - rerank::need_gb(&system_dir),
         rag::Plan::Off(_) => budget,
     };
     let pick = picker::pick(&system_dir, &engine, budget, ctx, &host, plat == Platform::MacIntel)
@@ -282,10 +283,16 @@ fn main() {
     let mut server = chat::start_server(&engine, &pick.path, ctx, pick.device.ngl(), &reasoning)
         .unwrap_or_else(|e| fail(&format!("Could not start the AI engine: {e}")));
     let mut rag = start_rag(&root, &system_dir, &engine, rag_plan, !ram_index);
+    if let Some(r) = rag.as_mut() {
+        match rerank::choose(&system_dir, pick.device, ram_gb).and_then(|m| rerank::start(&engine, &m, pick.device)) {
+            Ok(rr) => r.reranker = Some(rr),
+            Err(why) => println!("  Reranker: {why}"),
+        }
+    }
     if let Err(e) = chat::wait_ready(&mut server) {
         let _ = server.child.kill();
-        if let Some(mut r) = rag {
-            let _ = r.server.child.kill();
+        if let Some(r) = rag.as_mut() {
+            r.stop();
         }
         fail(&e);
     }
@@ -301,9 +308,8 @@ fn main() {
 
     let _ = server.child.kill();
     let _ = server.child.wait();
-    if let Some(mut r) = rag {
-        let _ = r.server.child.kill();
-        let _ = r.server.child.wait();
+    if let Some(r) = rag.as_mut() {
+        r.stop();
     }
     wipe(&root, &system_dir);
     clear_screen();

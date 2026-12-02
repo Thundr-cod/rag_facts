@@ -26,3 +26,4 @@ data/
 # Built-in library shipped on the drive (and its prebuilt index); not part of the repo
 .system/library/
 .system/embed/*.gguf
+.system/rerank/*.gguf
