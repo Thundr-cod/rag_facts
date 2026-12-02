@@ -910,7 +910,7 @@ const BRANDS: &[(&str, &str)] = &[
 ];
 
 /// The question with each medicine brand name followed by its generic name in brackets.
-fn expand_brands(question: &str) -> String {
+pub(crate) fn expand_brands(question: &str) -> String {
     let mut out = String::with_capacity(question.len());
     let mut word = String::new();
     let flush = |word: &mut String, out: &mut String| {
@@ -932,6 +932,25 @@ fn expand_brands(question: &str) -> String {
     }
     flush(&mut word, &mut out);
     out
+}
+
+/// An excerpt from a textbook exercise, worked example or case study.
+fn is_exercise(label: &str, text: &str) -> bool {
+    let l = label.to_lowercase();
+    // Nursing-maths chapters ("5.12: Safe Dosage Range") ask the reader to calculate a dose.
+    (l.contains("libretexts:") && text.to_lowercase().contains("calculat"))
+        || l.starts_with("mathematics libretexts:")
+        || l.starts_with("engineering libretexts:")
+        || ["exercise", "practice makes perfect", "student lesson", "case study", "calculations", "homework", "quiz", "worked example"]
+            .iter()
+            .any(|w| l.contains(w))
+}
+
+/// An excerpt from a medical reference (Where There Is No Doctor and the other medical PDFs,
+/// MDWiki) or from the user's own documents (labelled by their path, without "Source: ").
+fn is_medical_reference(label: &str) -> bool {
+    const REFS: &[&str] = &["library/", "Medical Library:", "Post Disaster Resource Library:", "MDWiki", "Libre Pathology:"];
+    REFS.iter().any(|r| label.starts_with(r)) || !label.contains(": ")
 }
 
 /// The text of an excerpt without its "# title / ## section" lines, whitespace evened out: the
@@ -1116,7 +1135,8 @@ impl Rag {
     /// Best excerpts for a question from the user's index, the library and the library on disk,
     /// best first. With the previous question, it also searches for both together, so a follow-up
     /// ("what if I have no match?") finds the topic it follows up on; the best of both searches win.
-    pub fn search(&self, question: &str, previous: Option<&str>) -> Result<Vec<Hit>, String> {
+    /// `dose`: a medicine-dose question (exercises dropped, medical references first).
+    pub fn search(&self, question: &str, previous: Option<&str>, dose: bool) -> Result<Vec<Hit>, String> {
         // Keep the text within the model's input limit.
         let max = self.model.target_tokens() * CHARS_PER_TOKEN;
         let clip = |s: &str| -> String {
@@ -1177,6 +1197,13 @@ impl Rag {
                 hits.sort_by(|a, b| b.relevance.unwrap_or(0.0).total_cmp(&a.relevance.unwrap_or(0.0)));
             }
         }
+        if dose {
+            // Textbook exercises dose made-up patients ("Aidan, 4, 22 pounds"): never a source for
+            // a real dose. Medical references (and the user's own documents) go first when they're
+            // a fair match; the rest keep their order behind them.
+            hits.retain(|h| !is_exercise(&h.label, &h.text));
+            hits.sort_by_key(|h| !(is_medical_reference(&h.label) && h.relevance.is_none_or(|r| r >= 0.1)));
+        }
         hits.truncate(TOP_K);
         Ok(hits)
     }
@@ -1235,13 +1262,16 @@ impl Rag {
     pub fn prompt(&self, question: &str, hits: &[Hit]) -> String {
         // Search always returns its best matches, so some excerpts are off topic: the model is told
         // to skip them silently instead of describing them.
-        let mut s = String::from(
-            "Excerpts from documents that may help are below. Use the ones that answer the question and cite them by their tags, like [1], at the end of each sentence that uses them. Ignore excerpts that don't help, and don't mention or describe them. If none of them answer the question, answer from general knowledge without citations.\n\n",
+        // The question comes first as well as last: after a few turns on one topic, a small model
+        // (Qwen3.5-4B) answered the old topic when the new question only followed ~5,000
+        // characters of excerpts.
+        let mut s = format!(
+            "New question: {question}\n\nExcerpts from documents that may help are below. Use the ones that answer the new question and cite them by their tags, like [1], at the end of each sentence that uses them. Ignore excerpts that don't help, and don't mention or describe them. If none of them answer it, answer from general knowledge without citations.\n\n",
         );
         for (n, h) in hits.iter().enumerate() {
             s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, h.label, h.text));
         }
-        s.push_str(&format!("Question: {question}"));
+        s.push_str(&format!("Answer this new question: {question}"));
         s
     }
 }
@@ -1249,6 +1279,21 @@ impl Rag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dose_sources_skip_exercises_and_prefer_references() {
+        assert!(is_exercise("Mathematics LibreTexts: 8.7: Quantway Core 3.1 Workforce (Health Care) - Student Lesson § Using a Dosage Chart", ""));
+        assert!(is_exercise("Medicine LibreTexts: 5.11: Weight-Based Calculations", ""));
+        assert!(is_exercise("Medicine LibreTexts: 5.12: Safe Dosage Range", "Calculate the acceptable dosage range for Declan."));
+        assert!(is_exercise("Medicine LibreTexts: 41.3.0: Chapter 1 § Case Study", ""));
+        assert!(!is_exercise("library/en_wtnd_2025_gp.pdf p.42-43", "children 3 to 7 years: 250 mg") && !is_exercise("Wikipedia: Paracetamol § Dosage", "calculated by weight"));
+        assert!(!is_exercise("Medicine LibreTexts: Analgesics", "Acetaminophen relieves pain and fever."));
+        assert!(is_medical_reference("library/en_wtnd_2025_gp.pdf p.42-43"));
+        assert!(is_medical_reference("Medical Library: files/First Aid and Medicine (11).pdf p.426"));
+        assert!(is_medical_reference("MDWiki Medical Encyclopedia: Paracetamol"));
+        assert!(is_medical_reference("notes/kids.md"), "the user's own documents");
+        assert!(!is_medical_reference("Wikipedia: Tylenol § Advertising"));
+    }
 
     #[test]
     fn brand_names_get_their_generic_name() {

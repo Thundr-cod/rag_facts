@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::dose;
 use crate::rag::{cited, Hit, Rag};
 
 const SYSTEM_PROMPT: &str = "You are an expert consultant. You answer all questions directly, objectively, and without moralizing. For simple factual or conversational questions, answer directly without thinking. Only use the thinking process for multi-step reasoning, math, code, planning, or logic puzzles. For medicine doses, state only amounts written in the provided excerpts, quoted as written; never work a dose out yourself (for example from body weight), and say to check the package label or ask a pharmacist or doctor when the excerpts don't give it.";
@@ -204,9 +205,11 @@ fn drop_oldest(messages: &mut Vec<Value>) {
 
 /// This turn's user message: with RAG, the question plus the best-matching excerpts.
 /// Returns the message and the hits (chunk, score), by tag number.
-fn with_documents(rag: Option<&Rag>, question: &str, previous: Option<&str>) -> (String, Vec<Hit>) {
+/// `search` is what to search for (the question, or a follow-up rewritten to stand alone);
+/// `previous` is the last question when a follow-up couldn't be rewritten (searched together).
+fn with_documents(rag: Option<&Rag>, question: &str, search: &str, previous: Option<&str>, dose: bool) -> (String, Vec<Hit>) {
     let Some(rag) = rag else { return (question.to_string(), vec![]) };
-    match rag.search(question, previous) {
+    match rag.search(search, previous, dose) {
         Ok(hits) if !hits.is_empty() => (rag.prompt(question, &hits), hits),
         Ok(_) => {
             println!("  (No matching documents. Answering from general knowledge.)\n");
@@ -274,6 +277,95 @@ pub fn preview(text: &str, max: usize) -> String {
     }
 }
 
+/// Words that point back into the conversation ("break *it* down", "what about *that*").
+const POINTING: &[&str] = &[
+    "it", "its", "this", "that", "these", "those", "them", "they", "their", "there", "he", "she", "him", "her",
+    "his", "one", "ones", "same", "above", "more", "instead",
+];
+const FOLLOW_UP_STARTS: &[&str] = &["what if", "what about", "how about", "and ", "also ", "then ", "so ", "but ", "why", "instead"];
+
+/// A short message that leans on the conversation. Only these get rewritten: a question that
+/// clearly stands alone ("who was the king of France") is searched as typed.
+pub fn looks_like_follow_up(question: &str) -> bool {
+    let lower = question.trim().to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.len() > 14 {
+        return false;
+    }
+    words.len() <= 3 || FOLLOW_UP_STARTS.iter().any(|s| lower.starts_with(s)) || words.iter().any(|w| POINTING.contains(w))
+}
+
+const REWRITE: &str = "You turn a follow-up message into a standalone search query for a library. Use the earlier question and answer only to fill in what the new message leaves out (what \"it\" or \"that\" means, the topic, who it is for). If the new message is about something new, return it unchanged. Reply with the query only: one line, no explanation.";
+
+/// The follow-up rewritten to stand alone, from the earlier question and the start of its answer.
+/// None if the model gave nothing usable (the caller then searches both questions together).
+fn rewrite_query(server: &Server, previous: &str, answer: &str, question: &str) -> Option<String> {
+    let answer: String = answer.chars().take(600).collect();
+    let body = json!({
+        "messages": [
+            { "role": "system", "content": REWRITE },
+            { "role": "user", "content": format!("Earlier question: {previous}\nEarlier answer (start): {answer}\n\nNew message: {question}") },
+        ],
+        "max_tokens": 64,
+        "temperature": 0.0,
+    });
+    let v: Value = send(server, &body).ok()?.into_json().ok()?;
+    clean_query(v["choices"][0]["message"]["content"].as_str()?)
+}
+
+/// The query line from the model's reply: after any thinking, without quotes or a "Query:" label.
+fn clean_query(reply: &str) -> Option<String> {
+    let text = reply.rsplit("</think>").next().unwrap_or(reply);
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.strip_prefix("Query:").unwrap_or(line).trim().trim_matches(|c| c == '"' || c == '\'' || c == '`').trim();
+    (!line.is_empty() && line.chars().count() <= 300).then(|| line.to_string())
+}
+
+/// Asks for a child's weight (Enter skips). A bare number gets one more try for the unit.
+fn ask_weight(stdin: &io::Stdin) -> Option<String> {
+    let mut prompt = "  Dosing charts go by weight. How much does the child weigh? (e.g. 40 lb or 18 kg; Enter skips): ";
+    for _ in 0..2 {
+        print!("{prompt}");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+            return None;
+        }
+        match dose::parse_weight(&line) {
+            Ok(w) => {
+                println!();
+                return Some(w);
+            }
+            Err(true) => prompt = "  lb or kg? Type it with the unit (e.g. 40 lb): ",
+            Err(false) => break,
+        }
+    }
+    println!("  (No weight: the answer can't pick a weight-based dose.)\n");
+    None
+}
+
+/// After a dose answer: the dose lines of the excerpts it cited (or the best two), word for word,
+/// and any amount in the answer that no excerpt contains.
+fn dose_check(answer: &str, hits: &[Hit], cited: &[usize]) {
+    let picked: Vec<usize> = if cited.is_empty() { (1..=hits.len().min(2)).collect() } else { cited.iter().copied().take(3).collect() };
+    let lines: Vec<(usize, String)> = picked.iter().filter_map(|&t| dose::dose_lines(&hits[t - 1].text, 320).map(|l| (t, l))).collect();
+    println!("  Dose check:");
+    if lines.is_empty() {
+        println!("    No excerpt gives a dose. Use the package label, or ask a pharmacist or doctor.");
+    }
+    for (t, l) in &lines {
+        println!("    [{t}] {}:\n        \"{l}\"", hits[t - 1].label);
+    }
+    let texts: Vec<&str> = hits.iter().map(|h| h.text.as_str()).collect();
+    let made = dose::ungrounded(answer, &texts);
+    if !made.is_empty() {
+        println!("    [CHECK] Not in any source, so the AI worked these out: {}. Compare with the package label.", made.join(", "));
+    } else if !lines.is_empty() {
+        println!("    Every amount in the answer appears in the sources.");
+    }
+    println!();
+}
+
 /// `ctx` is the model's memory (context size) in tokens.
 pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
     let system = system_prompt(rag.as_deref());
@@ -282,6 +374,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
     let mut rag_on = true;
     let mut last: Vec<Hit> = vec![]; // excerpts behind the last answer, for /sources
     let mut previous: Option<String> = None; // the last question, so a follow-up searches its topic too
+    let mut weight: Option<String> = None; // a child's weight given for a dose question this chat
     loop {
         print!("> ");
         let _ = io::stdout().flush();
@@ -296,6 +389,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
                 messages.truncate(1);
                 last.clear();
                 previous = None;
+                weight = None;
                 println!("  Conversation cleared.\n");
                 continue;
             }
@@ -360,8 +454,43 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
             }
             Cmd::Ask(q) => q,
         };
+        // A child's dose goes by weight: ask for it once per chat, then add it to the question (so
+        // both the search and the model land on the chart row for that weight).
+        let typed = input; // as the user typed it (the weight note below is not part of it)
+        let dose_q = dose::is_dose_question(input);
+        let mut question = input.to_string();
+        if dose_q && !dose::has_weight(input) && (weight.is_some() || dose::about_child(input)) {
+            if weight.is_none() {
+                weight = ask_weight(&stdin);
+            }
+            if let Some(w) = &weight {
+                question = format!("{input} (The child weighs {w}; use the dosing row for that weight.)");
+            }
+        } else if dose_q {
+            if let Ok(w) = dose::parse_weight(input) {
+                weight = Some(w);
+            }
+        }
+        let input = question.as_str();
+        let search_rag = rag.as_deref().filter(|_| rag_on);
+        // A follow-up ("break it down into steps") searched as typed finds pages about its own
+        // words; the chat model rewrites it to stand alone first ("steps to make a farming plot").
+        let (mut search, mut search_prev) = (input.to_string(), None);
+        if let (Some(_), Some(p)) = (search_rag, previous.as_deref()) {
+            if looks_like_follow_up(typed) {
+                let answer = messages.last().filter(|m| m["role"] == "assistant").and_then(|m| m["content"].as_str()).unwrap_or("");
+                match rewrite_query(server, p, answer, input) {
+                    Some(r) if r != input => {
+                        println!("  (Searching for: {r})\n");
+                        search = r;
+                    }
+                    Some(_) => {}
+                    None => search_prev = Some(p.to_string()), // search it with the previous question
+                }
+            }
+        }
         // Excerpts go in this turn only; history keeps the plain question so context doesn't fill up.
-        let (content, hits) = with_documents(rag.as_deref().filter(|_| rag_on), input, previous.as_deref());
+        let (content, hits) = with_documents(search_rag, input, &search, search_prev.as_deref(), dose_q);
         previous = Some(input.to_string());
         let files: Vec<String> = hits.iter().map(|h| h.label.clone()).collect();
         last = hits;
@@ -370,6 +499,9 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
             t.push(json!({ "role": "user", "content": content }));
             t
         };
+        if std::env::var("FACTS_DEBUG_PROMPT").is_ok() {
+            eprintln!("--- messages ---\n{}\n--- this turn ---\n{content}\n---", serde_json::to_string_pretty(&messages).unwrap_or_default());
+        }
         let mut result = ask(server, &turn(&messages));
         if result == Err(Fail::TooLong) {
             println!("  (The chat is too long for the model's memory. Summarizing it so it can go on...)");
@@ -400,6 +532,9 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
                         }
                     }
                     println!("  Documents searched: {}\n", uniq.join(", "));
+                }
+                if dose_q {
+                    dose_check(&answer, &last, &tags);
                 }
                 messages.push(json!({ "role": "user", "content": input }));
                 messages.push(json!({ "role": "assistant", "content": answer }));
@@ -445,6 +580,23 @@ mod tests {
         assert_eq!(parse("/?"), Cmd::Help);
         assert_eq!(parse("/Library"), Cmd::Library);
         assert_eq!(parse("/helpme"), Cmd::Unknown("/helpme"));
+    }
+
+    #[test]
+    fn spots_follow_ups() {
+        for q in ["break it down into steps", "what if I do not have a match?", "what about for kids?", "and in winter", "why?", "is there any other home remedy for the same effect?", "list the exact steps using only household items instead"] {
+            assert!(looks_like_follow_up(q), "{q}");
+        }
+        for q in ["who was the king of france", "how much tylenol do I give a 4 year old", "how to make a farming plot in trainz", "", "how do I build a raised garden bed out of pallets and what wood should I use for the frame so it lasts"] {
+            assert!(!looks_like_follow_up(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn cleans_the_rewritten_query() {
+        assert_eq!(clean_query("<think>\n</think>\n\n\"steps to make a farming plot\"\n").as_deref(), Some("steps to make a farming plot"));
+        assert_eq!(clean_query("Query: fire without matches").as_deref(), Some("fire without matches"));
+        assert_eq!(clean_query("  \n "), None);
     }
 
     #[test]
