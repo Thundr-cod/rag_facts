@@ -295,21 +295,46 @@ pub fn looks_like_follow_up(question: &str) -> bool {
     words.len() <= 3 || FOLLOW_UP_STARTS.iter().any(|s| lower.starts_with(s)) || words.iter().any(|w| POINTING.contains(w))
 }
 
-const REWRITE: &str = "You turn a follow-up message into a standalone search query for a library. Use the earlier question and answer only to fill in what the new message leaves out (what \"it\" or \"that\" means, the topic, who it is for). If the new message is about something new, return it unchanged. Reply with the query only: one line, no explanation.";
+const REWRITE: &str = "You turn a follow-up message into a standalone search query for a library. Use the earlier conversation only to fill in what the new message leaves out (what \"it\" or \"that\" means, the topic, who it is for). The new message may point back to any earlier topic, not only the last one: \"the medicine\" means the medicine talked about earlier, even if the last question was about something else. If the new message is about something new, return it unchanged. Reply with the query only: one line, no explanation.";
 
-/// The follow-up rewritten to stand alone, from the earlier question and the start of its answer.
+/// How many earlier exchanges the rewrite sees ("the medicine" may be three questions back).
+const REWRITE_TURNS: usize = 3;
+
+/// The earlier conversation for the rewrite: the last few questions, each with the start of its
+/// answer, oldest first.
+fn recent_turns(messages: &[Value]) -> String {
+    let turns: Vec<&Value> = messages.iter().filter(|m| m["role"] == "user" || m["role"] == "assistant").collect();
+    let from = turns.len().saturating_sub(REWRITE_TURNS * 2);
+    turns[from..]
+        .iter()
+        .map(|m| {
+            let text = m["content"].as_str().unwrap_or("");
+            if m["role"] == "user" {
+                // Without the weight note: the rewrite copied it into the query.
+                format!("Question: {}", text.split(" (The child weighs").next().unwrap_or(text))
+            } else {
+                format!("Answer (start): {}", text.chars().take(300).collect::<String>().replace('\n', " "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The follow-up rewritten to stand alone, from the last few exchanges.
 /// None if the model gave nothing usable (the caller then searches both questions together).
-fn rewrite_query(server: &Server, previous: &str, answer: &str, question: &str) -> Option<String> {
-    let answer: String = answer.chars().take(600).collect();
+fn rewrite_query(server: &Server, messages: &[Value], question: &str) -> Option<String> {
     let body = json!({
         "messages": [
             { "role": "system", "content": REWRITE },
-            { "role": "user", "content": format!("Earlier question: {previous}\nEarlier answer (start): {answer}\n\nNew message: {question}") },
+            { "role": "user", "content": format!("Earlier conversation (oldest first):\n{}\n\nNew message: {question}", recent_turns(messages)) },
         ],
         "max_tokens": 64,
         "temperature": 0.0,
     });
     let v: Value = send(server, &body).ok()?.into_json().ok()?;
+    if std::env::var("FACTS_DEBUG_PROMPT").is_ok() {
+        eprintln!("--- rewrite reply ---\n{}\n---", v["choices"][0]["message"]);
+    }
     clean_query(v["choices"][0]["message"]["content"].as_str()?)
 }
 
@@ -321,9 +346,11 @@ fn clean_query(reply: &str) -> Option<String> {
     (!line.is_empty() && line.chars().count() <= 300).then(|| line.to_string())
 }
 
-/// Asks for a child's weight (Enter skips). A bare number gets one more try for the unit.
+/// Asks for a child's weight (Enter skips). A bare number gets one more try for the unit, which
+/// may be the unit alone ("40", then "lb").
 fn ask_weight(stdin: &io::Stdin) -> Option<String> {
     let mut prompt = "  Dosing charts go by weight. How much does the child weigh? (e.g. 40 lb or 18 kg; Enter skips): ";
+    let mut number: Option<String> = None;
     for _ in 0..2 {
         print!("{prompt}");
         let _ = io::stdout().flush();
@@ -331,12 +358,17 @@ fn ask_weight(stdin: &io::Stdin) -> Option<String> {
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
             return None;
         }
-        match dose::parse_weight(&line) {
+        let parsed = dose::parse_weight(&line)
+            .or_else(|e| number.as_ref().map_or(Err(e), |n| dose::parse_weight(&format!("{n} {}", line.trim()))));
+        match parsed {
             Ok(w) => {
                 println!();
                 return Some(w);
             }
-            Err(true) => prompt = "  lb or kg? Type it with the unit (e.g. 40 lb): ",
+            Err(true) => {
+                number = Some(line.trim().to_string());
+                prompt = "  lb or kg? ";
+            }
             Err(false) => break,
         }
     }
@@ -454,41 +486,44 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
             }
             Cmd::Ask(q) => q,
         };
-        // A child's dose goes by weight: ask for it once per chat, then add it to the question (so
-        // both the search and the model land on the chart row for that weight).
         let typed = input; // as the user typed it (the weight note below is not part of it)
-        let dose_q = dose::is_dose_question(input);
-        let mut question = input.to_string();
-        if dose_q && !dose::has_weight(input) && (weight.is_some() || dose::about_child(input)) {
-            if weight.is_none() {
-                weight = ask_weight(&stdin);
-            }
-            if let Some(w) = &weight {
-                question = format!("{input} (The child weighs {w}; use the dosing row for that weight.)");
-            }
-        } else if dose_q {
-            if let Ok(w) = dose::parse_weight(input) {
-                weight = Some(w);
-            }
-        }
-        let input = question.as_str();
         let search_rag = rag.as_deref().filter(|_| rag_on);
         // A follow-up ("break it down into steps") searched as typed finds pages about its own
         // words; the chat model rewrites it to stand alone first ("steps to make a farming plot").
-        let (mut search, mut search_prev) = (input.to_string(), None);
+        let (mut rewritten, mut search_prev) = (None::<String>, None);
         if let (Some(_), Some(p)) = (search_rag, previous.as_deref()) {
             if looks_like_follow_up(typed) {
-                let answer = messages.last().filter(|m| m["role"] == "assistant").and_then(|m| m["content"].as_str()).unwrap_or("");
-                match rewrite_query(server, p, answer, input) {
-                    Some(r) if r != input => {
+                match rewrite_query(server, &messages, typed) {
+                    Some(r) if r != typed => {
                         println!("  (Searching for: {r})\n");
-                        search = r;
+                        rewritten = Some(r);
                     }
                     Some(_) => {}
                     None => search_prev = Some(p.to_string()), // search it with the previous question
                 }
             }
         }
+        // A child's dose goes by weight: ask for it once per chat, then add it to the question (so
+        // both the search and the model land on the chart row for that weight). A follow-up counts
+        // by its rewrite too ("show me the chart for this" -> "tylenol dosage chart for a 4 year old").
+        let either = |f: fn(&str) -> bool| f(typed) || rewritten.as_deref().is_some_and(f);
+        let dose_q = either(dose::is_dose_question);
+        let mut note = String::new();
+        if dose_q && !dose::has_weight(typed) && (weight.is_some() || either(dose::about_child)) {
+            if weight.is_none() {
+                weight = ask_weight(&stdin);
+            }
+            if let Some(w) = &weight {
+                note = format!(" (The child weighs {w}; use the dosing row for that weight.)");
+            }
+        } else if dose_q {
+            if let Ok(w) = dose::parse_weight(typed) {
+                weight = Some(w);
+            }
+        }
+        let question = format!("{typed}{note}");
+        let input = question.as_str();
+        let search = format!("{}{note}", rewritten.as_deref().unwrap_or(typed));
         // Excerpts go in this turn only; history keeps the plain question so context doesn't fill up.
         let (content, hits) = with_documents(search_rag, input, &search, search_prev.as_deref(), dose_q);
         previous = Some(input.to_string());
@@ -533,7 +568,8 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
                     }
                     println!("  Documents searched: {}\n", uniq.join(", "));
                 }
-                if dose_q {
+                // Also when the answer volunteers a dose ("any other medicine?" -> "ibuprofen, 100 mg").
+                if dose_q || dose::gives_dose(&answer) {
                     dose_check(&answer, &last, &tags);
                 }
                 messages.push(json!({ "role": "user", "content": input }));
@@ -597,6 +633,21 @@ mod tests {
         assert_eq!(clean_query("<think>\n</think>\n\n\"steps to make a farming plot\"\n").as_deref(), Some("steps to make a farming plot"));
         assert_eq!(clean_query("Query: fire without matches").as_deref(), Some("fire without matches"));
         assert_eq!(clean_query("  \n "), None);
+    }
+
+    #[test]
+    fn rewrite_sees_the_last_few_exchanges() {
+        let m = |role: &str, c: &str| json!({ "role": role, "content": c });
+        let msgs = vec![
+            m("system", "s"),
+            m("user", "q1"), m("assistant", "a1"),
+            m("user", "how much tylenol"), m("assistant", "250 mg\nper dose"),
+            m("user", "any other medicine?"), m("assistant", "ibuprofen"),
+            m("user", "how to make a farming plot"), m("assistant", "x".repeat(500).as_str()),
+        ];
+        let t = recent_turns(&msgs);
+        assert!(!t.contains("q1") && t.contains("Question: how much tylenol") && t.contains("250 mg per dose"), "{t}");
+        assert!(t.ends_with(&format!("Answer (start): {}", "x".repeat(300))), "{t}");
     }
 
     #[test]

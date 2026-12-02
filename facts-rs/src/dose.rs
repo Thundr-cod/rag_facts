@@ -42,6 +42,11 @@ pub fn is_dose_question(question: &str) -> bool {
     w.iter().any(|x| MEDICINE_WORDS.contains(&x.as_str())) && w.iter().any(|x| DOSE_WORDS.contains(&x.as_str()))
 }
 
+/// The text names a medicine and an amount of something ("ibuprofen ... 100 mg").
+pub fn gives_dose(text: &str) -> bool {
+    !amounts(text, AMOUNT_UNITS).is_empty() && words(&expand_brands(text)).iter().any(|x| MEDICINE_WORDS.contains(&x.as_str()))
+}
+
 /// The question is about a child (where doses go by weight).
 pub fn about_child(question: &str) -> bool {
     let lower = question.to_lowercase();
@@ -161,20 +166,24 @@ pub fn dose_lines(text: &str, max: usize) -> Option<String> {
     }
     // A dosing chart ("children 3 to 7 years: 250 mg") beats the first amount on the page ("comes
     // in: 300 to 500 mg tablets"): start at the first age or weight that has an amount right after.
+    // A row with a colon ("adults: 200 to 400 mg") beats prose ("40 mg/kg a day for adults").
     let text_lower: String = lower.iter().collect();
-    let row = ["year", "month", " lb", " kg", "adult", "weigh"].iter().filter_map(|w| {
-        let mut at = 0;
-        while let Some(b) = text_lower[at..].find(w) {
-            let pos = text_lower[..at + b].chars().count();
-            let after: String = chars[pos..(pos + 40).min(chars.len())].iter().collect();
-            if !amounts(&after, AMOUNT_UNITS).is_empty() {
-                return Some(pos);
+    let row = |colon: bool| {
+        ["year", "month", " lb", " kg", "adult", "weigh"].iter().filter_map(|w| {
+            let mut at = 0;
+            while let Some(b) = text_lower[at..].find(w) {
+                let pos = text_lower[..at + b].chars().count();
+                let after: String = chars[pos..(pos + 40).min(chars.len())].iter().collect();
+                let has_colon = after.find(':').is_some_and(|c| after[..c].chars().count() <= 20);
+                if (!colon || has_colon) && !amounts(&after, AMOUNT_UNITS).is_empty() {
+                    return Some(pos);
+                }
+                at += b + w.len();
             }
-            at += b + w.len();
-        }
-        None
-    });
-    let start = match row.min() {
+            None
+        }).min()
+    };
+    let start = match row(true).or_else(|| row(false)) {
         Some(pos) => pos.saturating_sub(60),
         None => first.saturating_sub(80),
     };
@@ -203,6 +212,9 @@ mod tests {
         assert!(about_child("how much tylenol can I give a 4 yr old"));
         assert!(about_child("dose for my son"));
         assert!(!about_child("what dose of ibuprofen for an adult"));
+        assert!(gives_dose("Ibuprofen also works: typically 100 mg every 6-8 hours."));
+        assert!(!gives_dose("Give acetaminophen (Tylenol) to lower the fever."), "no amount");
+        assert!(!gives_dose("Plant a plot of 100 square feet."));
     }
 
     #[test]
@@ -236,6 +248,10 @@ mod tests {
         );
         let lines = dose_lines(&wtnd, 320).unwrap();
         assert!(lines.contains("children 3 to 7 years: 250 mg (½ tablet)") && !lines.contains("comes in"), "{lines}");
+        // Ibuprofen in Where There Is No Doctor: the "adults:" row, not "40 mg/kg a day for adults".
+        let ibu = "Take it every 6 to 8 hours. Do not take more than 3200 mg a day for adults or more than 40 mg/kg a day for children. Always take it with food. In each dose give: adults: 200 to 400 mg (1 to 2 200-mg tablets) children 6 to 11 years: 200 to 300 mg";
+        let lines = dose_lines(ibu, 200).unwrap();
+        assert!(lines.contains("adults: 200 to 400 mg") && !lines.contains("every 6 to 8"), "{lines}");
         assert_eq!(dose_lines("# Title\nNo numbers here at all.", 300), None);
         assert!(dose_lines(&format!("{} 5 mg {}", "x ".repeat(300), "y ".repeat(300)), 200).unwrap().chars().count() <= 202);
     }
