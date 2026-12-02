@@ -558,11 +558,12 @@ dependencies = [
 
 [[package]]
 name = "facts"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "age",
  "bincode",
  "ctrlc",
+ "flate2",
  "pdf-extract",
  "rpassword",
  "serde",

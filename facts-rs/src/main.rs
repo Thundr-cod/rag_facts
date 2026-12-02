@@ -2,9 +2,12 @@
 //! Lives at <drive>/.system/facts-<os>; the per-OS launcher scripts only start it.
 
 mod chat;
+mod dose;
+mod ivf;
 mod model_header;
 mod picker;
 mod rag;
+mod rerank;
 mod vault;
 
 use std::fs;
@@ -13,7 +16,8 @@ use std::process::{exit, Command};
 
 use sysinfo::System;
 
-const HELP: &str = "  Need help? Visit opensourceeverything.io and use the support chat.";
+const HELP: &str = "  Need help? Visit opensourceeverything.io and use the support chat.
+  This build is a fork, kept at github.com/Thundr-cod/rag_facts.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Platform {
@@ -80,25 +84,38 @@ enum Flag {
     Forget,
     Encrypt,
     Decrypt,
+    BuildLibrary,
+    BuildIvf { data: PathBuf, work: PathBuf },
+    IvfStatus { work: PathBuf },
     Run { ram_index: bool },
 }
 
 impl Flag {
     fn parse(args: impl Iterator<Item = String>) -> Result<Flag, String> {
         let (mut action, mut ram_index) = (None, false);
-        for a in args {
+        let mut args = args.into_iter();
+        while let Some(a) = args.next() {
             let f = match a.as_str() {
                 "--forget" => Flag::Forget,
+                "--build-ivf" => match (args.next(), args.next()) {
+                    (Some(d), Some(w)) if !d.starts_with("--") && !w.starts_with("--") => Flag::BuildIvf { data: d.into(), work: w.into() },
+                    _ => return Err("Usage: facts --build-ivf <rag_data folder> <work folder>".into()),
+                },
+                "--ivf-status" => match args.next() {
+                    Some(w) if !w.starts_with("--") => Flag::IvfStatus { work: w.into() },
+                    _ => return Err("Usage: facts --ivf-status <work folder>".into()),
+                },
                 "--encrypt" => Flag::Encrypt,
                 "--decrypt" => Flag::Decrypt,
+                "--build-library" => Flag::BuildLibrary,
                 "--ram-index" => {
                     ram_index = true;
                     continue;
                 }
-                other => return Err(format!("Unknown option {other}. Options: --ram-index, --forget, --encrypt, --decrypt, --version.")),
+                other => return Err(format!("Unknown option {other}. Options: --ram-index, --forget, --encrypt, --decrypt, --build-library, --build-ivf, --ivf-status, --version.")),
             };
             if action.replace(f).is_some() {
-                return Err("Use only one of --forget, --encrypt and --decrypt at a time.".into());
+                return Err("Use only one of --forget, --encrypt, --decrypt, --build-library, --build-ivf and --ivf-status at a time.".into());
             }
         }
         match action {
@@ -127,7 +144,13 @@ fn main() {
     });
     let system_dir = root.join(".system");
     let flag = Flag::parse(std::env::args().skip(1)).unwrap_or_else(|e| fail(&e));
-    {
+    if let Flag::BuildIvf { .. } = flag {
+        // A build has no chat to wipe; keep its output on screen and say how to go on.
+        let _ = ctrlc::set_handler(|| {
+            println!("\n\n  Stopped. Nothing is lost: run the same command again to continue where it left off.\n");
+            exit(130);
+        });
+    } else {
         let (root, system_dir) = (root.clone(), system_dir.clone());
         // Ctrl+C reaches llama-server too (same console), so only the wipe is left to do here.
         // It may come during a hidden passphrase prompt, which turned echo off: turn it back on, or
@@ -150,6 +173,27 @@ fn main() {
             }
             if vault::is_on(&system_dir) {
                 println!("  Your encrypted documents in .system/vault were kept; 'facts --decrypt' turns encryption off.");
+            }
+            return;
+        }
+        Flag::BuildLibrary => {
+            match build_library(&root, &system_dir, &engine_dir(&system_dir, platform())) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
+        Flag::BuildIvf { data, work } => {
+            match build_ivf(&system_dir, &engine_dir(&system_dir, platform()), &data, &work) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
+            }
+            return;
+        }
+        Flag::IvfStatus { work } => {
+            match ivf::status(&work) {
+                Ok(msg) => println!("  {msg}"),
+                Err(e) => fail(&e),
             }
             return;
         }
@@ -220,7 +264,7 @@ fn main() {
     };
     // The embedding server runs next to the chat model, so its memory comes off the budget.
     let budget = match &rag_plan {
-        rag::Plan::On { model, .. } => budget - model.need_gb(),
+        rag::Plan::On(docs) => budget - docs.model.need_gb() - rerank::need_gb(&system_dir),
         rag::Plan::Off(_) => budget,
     };
     let pick = picker::pick(&system_dir, &engine, budget, ctx, &host, plat == Platform::MacIntel)
@@ -240,10 +284,16 @@ fn main() {
     let mut server = chat::start_server(&engine, &pick.path, ctx, pick.device.ngl(), &reasoning)
         .unwrap_or_else(|e| fail(&format!("Could not start the AI engine: {e}")));
     let mut rag = start_rag(&root, &system_dir, &engine, rag_plan, !ram_index);
+    if let Some(r) = rag.as_mut() {
+        match rerank::choose(&system_dir, pick.device, ram_gb).and_then(|m| rerank::start(&engine, &m, pick.device)) {
+            Ok(rr) => r.reranker = Some(rr),
+            Err(why) => println!("  Reranker: {why}"),
+        }
+    }
     if let Err(e) = chat::wait_ready(&mut server) {
         let _ = server.child.kill();
-        if let Some(mut r) = rag {
-            let _ = r.server.child.kill();
+        if let Some(r) = rag.as_mut() {
+            r.stop();
         }
         fail(&e);
     }
@@ -259,9 +309,8 @@ fn main() {
 
     let _ = server.child.kill();
     let _ = server.child.wait();
-    if let Some(mut r) = rag {
-        let _ = r.server.child.kill();
-        let _ = r.server.child.wait();
+    if let Some(r) = rag.as_mut() {
+        r.stop();
     }
     wipe(&root, &system_dir);
     clear_screen();
@@ -276,36 +325,120 @@ fn main() {
 /// launch (plain chat still runs) with the reason shown.
 fn start_rag(root: &Path, system_dir: &Path, engine: &Path, plan: rag::Plan, persist: bool) -> Option<rag::Rag> {
     let off = |why: &str| println!("  RAG: off ({why})");
-    let (model, files, vault) = match plan {
+    let docs = match plan {
         rag::Plan::Off(why) => {
             off(&why);
             return None;
         }
-        rag::Plan::On { model, files, vault } => (model, files, vault),
+        rag::Plan::On(docs) => docs,
     };
-    let place = if vault.is_some() { "in the vault (encrypted)" } else { "in data/" };
-    println!("  Documents: {} file(s) {place}, embedding model {}", files.len(), model.name);
-    // Whole input in one batch (embedding models aren't causal); CPU, so it never competes for VRAM.
-    let n = model.ctx.to_string();
-    let extra = ["--embedding", "-b", &n, "-ub", &n, "-np", "1"];
-    let mut server = match chat::start_server(engine, &model.path, model.ctx as u32, "0", &extra) {
+    let place = if docs.vault.is_some() { "in the vault (encrypted)" } else { "in data/" };
+    let library = match docs.library.len() {
+        0 => String::new(),
+        n => format!(" + {n} in the built-in library"),
+    };
+    println!("  Documents: {} file(s) {place}{library}, embedding model {}", docs.files.len(), docs.model.name);
+    let server = match start_embedding(engine, &docs.model) {
         Ok(s) => s,
         Err(e) => {
-            off(&format!("could not start the embedding engine: {e}"));
+            off(&e);
             return None;
         }
     };
-    if let Err(e) = chat::wait_ready(&mut server) {
-        let _ = server.child.kill();
-        off(&e);
-        return None;
-    }
-    match rag::Rag::open(root, system_dir, model, files, vault, server, persist) {
+    match rag::Rag::open(root, system_dir, docs, server, persist) {
         Ok(r) => Some(r),
         Err(e) => {
             off(&format!("indexing failed: {e}"));
             None
         }
+    }
+}
+
+/// Starts the embedding server. Whole input in one batch (embedding models aren't causal); CPU,
+/// so it never competes for VRAM.
+fn start_embedding(engine: &Path, model: &rag::EmbedModel) -> Result<chat::Server, String> {
+    let n = model.ctx.to_string();
+    let extra = ["--embedding", "-b", &n, "-ub", &n, "-np", "1"];
+    let mut server = chat::start_server(engine, &model.path, model.ctx as u32, "0", &extra)
+        .map_err(|e| format!("could not start the embedding engine: {e}"))?;
+    if let Err(e) = chat::wait_ready(&mut server) {
+        let _ = server.child.kill();
+        return Err(e);
+    }
+    Ok(server)
+}
+
+/// `facts --build-library`: builds the index of .system/library so the drive ships with it and no
+/// user waits for it. Only new and changed documents are embedded; the user's are not touched.
+fn build_library(root: &Path, system_dir: &Path, engine: &Path) -> Result<String, String> {
+    let library = rag::library_scan(system_dir);
+    if library.is_empty() {
+        return Err("No .txt, .md or .pdf files in .system/library.".into());
+    }
+    let model = rag::find_model(system_dir)?;
+    println!("  Library: {} file(s), embedding model {}", library.len(), model.name);
+    let server = start_embedding(engine, &model)?;
+    let docs = rag::Docs { model, files: vec![], vault: None, user_docs: false, library };
+    let mut r = rag::Rag::open(root, system_dir, docs, server, true)?;
+    let _ = r.server.child.kill();
+    let _ = r.server.child.wait();
+    Ok(format!("{}\n  Saved in .system/library/.index.bin.", r.status()))
+}
+
+/// `facts --build-ivf <data> <work>`: builds (or resumes building) the library on disk from a
+/// prepped rag_data folder, then copies it to .system/library/ivf. Uses the GPU when there is one.
+fn build_ivf(system_dir: &Path, engine: &Path, data: &Path, work: &Path) -> Result<String, String> {
+    let model = rag::find_model(system_dir)?;
+    let mut cfg = ivf::Cfg::for_model(&model);
+    // Speed settings. None of them changes the result, so they can change between runs of one build.
+    let env = |name: &str, default: usize| -> Result<usize, String> {
+        match std::env::var(name) {
+            Ok(v) => v.trim().parse().ok().filter(|&n| n > 0).ok_or_else(|| format!("{name} must be a positive whole number, not {v:?}")),
+            Err(_) => Ok(default),
+        }
+    };
+    // Defaults measured on an RTX 5070 with Wikipedia (facts-rs/IVF_DESIGN.md): 1,110 chunks/s vs
+    // 800 for one engine with 8 slots and 512-token passes.
+    let engines = env("FACTS_IVF_ENGINES", 4)?; // engine processes sharing the GPU
+    let slots = env("FACTS_IVF_SLOTS", 4)?; // slots per engine (requests each runs at once)
+    let ubatch = env("FACTS_IVF_UBATCH", 2048)?.max(model.ctx); // tokens per GPU pass (>= one chunk)
+    cfg.request = env("FACTS_IVF_REQUEST", cfg.request)?; // texts per request
+    cfg.records_per_step = env("FACTS_IVF_STEP", cfg.records_per_step)?; // prepped chunks per checkpoint
+    if let Ok(n) = std::env::var("FACTS_IVF_STOP_AFTER") {
+        cfg.stop_after_steps = n.trim().parse().ok(); // benchmarking: stop after this many checkpoints
+    }
+    // A finished build: redo the quality check (e.g. after more group counts were added to it).
+    cfg.recheck = std::env::var("FACTS_IVF_RECHECK").is_ok_and(|v| v.trim() == "1");
+    println!("  Building the library on disk from {}", data.display());
+    println!("  Work folder: {} (Ctrl+C stops; run again to continue)", work.display());
+    println!(
+        "  Engine: {engines} x {slots} slots, {ubatch} tokens per GPU pass, {} texts per request, checkpoint every {} prepped chunks",
+        cfg.request,
+        cfg.records_per_step
+    );
+    let mut start = || -> Result<Box<dyn ivf::Embedder>, String> {
+        let ub = ubatch.to_string();
+        let b = ubatch.max(model.ctx * slots).to_string();
+        let extra = ["--embedding", "-b", &b, "-ub", &ub, "-np", &slots.to_string()];
+        let mut servers = vec![];
+        for _ in 0..engines {
+            let server = chat::start_server(engine, &model.path, (model.ctx * slots) as u32, "99", &extra)
+                .map_err(|e| format!("could not start the embedding engine: {e}"))?;
+            servers.push(server);
+        }
+        for i in 0..servers.len() {
+            if let Err(e) = chat::wait_ready(&mut servers[i]) {
+                for s in &mut servers {
+                    let _ = s.child.kill();
+                }
+                return Err(e);
+            }
+        }
+        Ok(Box::new(ivf::ServerEmbedder { servers, next: Default::default() }))
+    };
+    match ivf::build(data, work, &ivf::dir(system_dir), &model, &cfg, &mut start)? {
+        ivf::Outcome::Done(msg) => Ok(msg),
+        ivf::Outcome::Stopped => Ok("Stopped.".into()),
     }
 }
 
@@ -324,6 +457,13 @@ mod tests {
         assert_eq!(parse(&["--encrypt"]), Ok(Flag::Encrypt));
         assert_eq!(parse(&["--decrypt"]), Ok(Flag::Decrypt));
         assert_eq!(parse(&["--forget"]), Ok(Flag::Forget));
+        assert_eq!(parse(&["--build-library"]), Ok(Flag::BuildLibrary));
+        assert!(parse(&["--build-library", "--ram-index"]).is_err());
+        assert_eq!(parse(&["--build-ivf", "C:\\rag_data", "C:\\work"]), Ok(Flag::BuildIvf { data: "C:\\rag_data".into(), work: "C:\\work".into() }));
+        assert_eq!(parse(&["--ivf-status", "w"]), Ok(Flag::IvfStatus { work: "w".into() }));
+        assert!(parse(&["--build-ivf", "C:\\rag_data"]).unwrap_err().contains("Usage"));
+        assert!(parse(&["--build-ivf", "d", "--ram-index"]).unwrap_err().contains("Usage"));
+        assert!(parse(&["--build-ivf", "d", "w", "--forget"]).is_err());
         assert!(parse(&["--encrypt", "--decrypt"]).is_err());
         assert!(parse(&["--forget", "--ram-index"]).is_err());
         assert!(parse(&["--encrpyt"]).unwrap_err().contains("Unknown option --encrpyt"));

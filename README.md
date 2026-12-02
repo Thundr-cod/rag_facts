@@ -120,6 +120,38 @@ Without it, anyone holding the drive can read `data/` and the index. Encryption 
 - **Format:** each vault has its own random [age](https://age-encryption.org) key, kept in the hidden `.system/vault/.key.age` (plus an identical `.key-copy.age`) and locked with your passphrase (scrypt, slow on purpose so guessing is slow). Unlocking takes about a second per launch; documents and the index are encrypted to the key, which is instant. If `facts` is ever gone, `age -d -i .key.age -o notes.md notes.md.age` (inside `.system/vault/`) opens a document; age asks for the passphrase.
 - **Limits:** a forgotten passphrase means the documents are gone, with no recovery. Never delete the two hidden key files: without them the passphrase opens nothing. Flash drives spread writes across the chip, so plaintext deleted from `data/` may still be recoverable with lab tools; turn encryption on before adding files for the strongest protection. File names stay readable in `.system/vault/`. Models, engines and the per-PC model pick are not encrypted (nothing personal in them).
 
+#### Built-in library (drive builders)
+
+A drive can ship with its own set of documents, kept apart from the user's: put `.txt`, `.md` and `.pdf` files in `.system/library/` (subfolders are fine), then run `facts --build-library` once (for example `.system\facts-windows.exe --build-library`) to build their index, `.system/library/.index.bin`. Ship both; users then never wait for the library to be indexed. Re-running it only embeds new and changed files.
+
+- **Searched with the user's documents:** every question searches both; library passages are cited as `library/guide.pdf p.4`. With no documents in `data/` (or no consent, or no passphrase) the library is still searched on its own.
+- **Not the user's:** no consent question, never encrypted or moved into the vault, never deleted by `--forget`. Users don't need to touch it.
+- **Copying drives:** library files are matched by path and size, not date, so imaging or copying the drive doesn't trigger a rebuild. Build the index with the same embedding model that ships in `.system/embed/`; with a different one it is rebuilt at first launch.
+- **Not in git:** `.system/library/` is in `.gitignore`.
+
+#### Library on disk (large prepped collections)
+
+For collections far too big for RAM (Wikipedia and the like, already prepped into a `rag_data` folder of `part-*.jsonl.gz` chunk files plus `manifest.json`), the drive builder makes a **library on disk** in `.system/library/ivf/`. Its vectors stay on the drive, grouped by similarity; each question reads only the nearest groups (~30 MB, a fraction of a second on a USB 3 stick), so launch RAM stays around 60 MB however big it is. Design and measurements: `facts-rs/IVF_DESIGN.md`.
+
+Build it on a PC with a GPU (embedding Wikipedia takes about a day and a half on an RTX 5070), with a build of facts optimised for speed:
+
+```
+cd facts-rs
+set CARGO_TARGET_DIR=C:\facts-target
+set RUSTFLAGS=-C target-feature=+crt-static -C target-cpu=native
+cargo build --profile ivf
+set FACTS_ROOT=D:\facts
+C:\facts-target\ivf\facts.exe --build-ivf C:\path\to\rag_data C:\path\to\work_folder
+```
+
+Keep `CARGO_TARGET_DIR` and the work folder on a fast internal disk: compiling with the output on a USB stick took over 20 minutes and hadn't finished (50 s on an NVMe), and the build writes ~65 GB of work files. `FACTS_ROOT` is the drive; the embedding model and llama-server are taken from there and the finished library is copied there.
+
+- **Speed:** by default 4 engine processes share the GPU, 4 requests each, 2,048 tokens per GPU pass (one engine can't keep a GPU busy). Override with `FACTS_IVF_ENGINES`, `FACTS_IVF_SLOTS`, `FACTS_IVF_UBATCH`, `FACTS_IVF_REQUEST` (texts per request) and `FACTS_IVF_STEP` (prepped chunks per checkpoint); they change only the speed, so they may differ between runs of one build. On a PC without a GPU, use `FACTS_IVF_ENGINES=1`.
+- **Stop and resume:** Ctrl+C (or a reboot) at any point; run the same command again to continue. `facts --ivf-status <work_folder>` shows progress and time left. Changing `rag_data` or the embedding model mid-build is refused, so old and new work are never mixed.
+- **Steps:** re-split chunks to 256 tokens and embed them (GPU), train the groups (k-means), sort every chunk into its group, check search quality against an exact search (picks how many groups to read for ≥95% recall), then copy to `.system/library/ivf/` (needs ~40 GB free on the drive; `meta.bin` is copied last, so a half-copied library is ignored).
+- **Same model only:** it works only with the embedding model it was built with. On a drive with a different model in `.system/embed/` it is switched off with a warning naming the expected model; it is never rebuilt on a user's PC.
+- **Citations:** `Wikipedia: Treaty of Ghent § Terms`; loose PDFs as `library/manual.pdf p.4`.
+
 Thinking mode is OFF for fast, direct answers. It and the context size are set in the launcher's source (`facts-rs/src/main.rs`); `A GUIDE/READ_ME_FIRST.txt` explains the trade-offs under ADVANCED TWEAKS.
 
 ## What's In the Box
@@ -151,6 +183,7 @@ facts (v1.5)/
     ├── windows/                   # Windows engine (+ llama-bench.exe)
     ├── linux/                     # Linux engine (+ llama-bench)
     ├── embed/                     # Embedding model for RAG (bge-small-en-v1.5)
+    ├── library/                   # Built-in documents shipped with the drive (+ hidden .index.bin)
     ├── rag/index.bin              # Saved RAG index (only after you say yes; index.bin.age if encrypted)
     ├── vault/                     # Your documents, encrypted (only if you turn encryption on)
     ├── Qwen3.5-4B-abliterated.Q8_0.gguf     # High performance model (~4.5GB)
@@ -202,6 +235,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 - **Instagram:** [@open.source.everything](https://instagram.com/open.source.everything)
 - **Website:** [opensourceeverything.io](https://opensourceeverything.io)
 - **GitHub:** [github.com/WEAREOSE](https://github.com/WEAREOSE)
+- **This fork:** this build is forked on my GitHub page, [github.com/Thundr-cod](https://github.com/Thundr-cod): [Thundr-cod/rag_facts](https://github.com/Thundr-cod/rag_facts) (the built-in library on disk and the other 0.0.7 changes; open issues about those there)
 
 ## License
 

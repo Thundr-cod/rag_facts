@@ -9,6 +9,9 @@
   QUICK FIXES FIRST:
     1. Download the latest launcher from:
        https://github.com/WEAREOSE/facts
+       (This build is a fork: get its launcher from
+       https://github.com/Thundr-cod/rag_facts instead. The
+       original launcher can't read the built-in library.)
        Replace LinuxLaunch.sh and .system/facts-linux on the
        drive with the new ones.
 
@@ -527,6 +530,10 @@
   3. Reach out to us directly:
      Instagram: @open.source.everything
      Website:   opensourceeverything.io
+
+  4. This build is a fork, kept on my GitHub page:
+     https://github.com/Thundr-cod/rag_facts
+     Its launcher and built-in library come from there.
 
   Every drive is covered by our 30-day replacement guarantee.
   We are real people and we will make it right.
