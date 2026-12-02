@@ -14,7 +14,8 @@ use std::process::{exit, Command};
 
 use sysinfo::System;
 
-const HELP: &str = "  Need help? Visit opensourceeverything.io and use the support chat.";
+const HELP: &str = "  Need help? Visit opensourceeverything.io and use the support chat.
+  This build is a fork, kept at github.com/Thundr-cod/rag_facts.";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Platform {

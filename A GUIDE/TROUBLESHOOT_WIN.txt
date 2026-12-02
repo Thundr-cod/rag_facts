@@ -9,6 +9,9 @@
   QUICK FIXES FIRST:
     1. Download the latest launcher from:
        https://github.com/WEAREOSE/facts
+       (This build is a fork: get its launcher from
+       https://github.com/Thundr-cod/rag_facts instead. The
+       original launcher can't read the built-in library.)
        Replace WindowsLaunch.bat and .system\facts-windows.exe
        on the drive with the new ones. This fixes most issues.
 
@@ -304,7 +307,8 @@
   FIX: If you still see a Vulkan out-of-memory error, your
   launcher is out of date. Update it:
 
-    1. Go to https://github.com/WEAREOSE/facts
+    1. Go to https://github.com/Thundr-cod/rag_facts (this
+       build is a fork of https://github.com/WEAREOSE/facts)
     2. Download the newest WindowsLaunch.bat and
        facts-windows.exe (from the Releases page).
     3. Copy WindowsLaunch.bat onto the flash drive's root and
@@ -797,6 +801,10 @@
   Email:     support@opensourceeverything.io
   Instagram: @open.source.everything
   Website:   opensourceeverything.io
+  Fork:      github.com/Thundr-cod/rag_facts
+             This build is a fork of facts. by OSE, kept on
+             my GitHub page (github.com/Thundr-cod). For its
+             built-in library, open an issue there.
 
   We typically respond within 24 hours.
 

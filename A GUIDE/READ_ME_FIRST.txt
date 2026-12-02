@@ -451,6 +451,10 @@ license texts are included on this drive.
     Email:     support@opensourceeverything.io
     Instagram: @open.source.everything
     Website:   opensourceeverything.io
+    Fork:      github.com/Thundr-cod/rag_facts
+               This build is a fork of facts. by OSE, kept on
+               my GitHub page (github.com/Thundr-cod). For its
+               built-in library, open an issue there.
 
 
 ================================================================

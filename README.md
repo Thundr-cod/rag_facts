@@ -235,6 +235,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 - **Instagram:** [@open.source.everything](https://instagram.com/open.source.everything)
 - **Website:** [opensourceeverything.io](https://opensourceeverything.io)
 - **GitHub:** [github.com/WEAREOSE](https://github.com/WEAREOSE)
+- **This fork:** this build is forked on my GitHub page, [github.com/Thundr-cod](https://github.com/Thundr-cod): [Thundr-cod/rag_facts](https://github.com/Thundr-cod/rag_facts) (the built-in library on disk and the other 0.0.7 changes; open issues about those there)
 
 ## License
 
