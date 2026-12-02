@@ -15,6 +15,7 @@ if [ ! -x "$SYSTEM_DIR/facts-linux" ]; then
     echo ""
     echo "  [ERROR] .system/facts-linux is missing. Your drive may be corrupted."
     echo "  Need help? Visit opensourceeverything.io and use the support chat."
+    echo "  This build is a fork, kept at github.com/Thundr-cod/rag_facts."
     echo ""
     read -p "  Press Enter to exit..."
     exit 1

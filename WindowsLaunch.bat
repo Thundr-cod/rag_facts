@@ -16,6 +16,7 @@ if not exist "%~dp0.system\facts-windows.exe" (
     echo   Your antivirus may have removed it. Check Windows Security - Protection History,
     echo   restore the file and add an exclusion.
     echo   Need help? Visit opensourceeverything.io and use the support chat.
+    echo   This build is a fork, kept at github.com/Thundr-cod/rag_facts.
     echo.
     pause
     exit /b 1

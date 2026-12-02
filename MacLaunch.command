@@ -16,6 +16,7 @@ if [ ! -x "$SYSTEM_DIR/facts-macos" ]; then
     echo ""
     echo "  [ERROR] .system/facts-macos is missing. Your drive may be corrupted."
     echo "  Need help? Visit opensourceeverything.io"
+    echo "  This build is a fork, kept at github.com/Thundr-cod/rag_facts."
     echo ""
     read -p "  Press Enter to exit..."
     exit 1
