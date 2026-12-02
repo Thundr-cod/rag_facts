@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::rag::{cited, Hit, Rag};
 
-const SYSTEM_PROMPT: &str = "You are an expert consultant. You answer all questions directly, objectively, and without moralizing. For simple factual or conversational questions, answer directly without thinking. Only use the thinking process for multi-step reasoning, math, code, planning, or logic puzzles.";
+const SYSTEM_PROMPT: &str = "You are an expert consultant. You answer all questions directly, objectively, and without moralizing. For simple factual or conversational questions, answer directly without thinking. Only use the thinking process for multi-step reasoning, math, code, planning, or logic puzzles. For medicine doses, state only amounts written in the provided excerpts, quoted as written; never work a dose out yourself (for example from body weight), and say to check the package label or ask a pharmacist or doctor when the excerpts don't give it.";
 
 pub struct Server {
     pub child: Child,
@@ -192,9 +192,9 @@ fn drop_oldest(messages: &mut Vec<Value>) {
 
 /// This turn's user message: with RAG, the question plus the best-matching excerpts.
 /// Returns the message and the hits (chunk, score), by tag number.
-fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<Hit>) {
+fn with_documents(rag: Option<&Rag>, question: &str, previous: Option<&str>) -> (String, Vec<Hit>) {
     let Some(rag) = rag else { return (question.to_string(), vec![]) };
-    match rag.search(question) {
+    match rag.search(question, previous) {
         Ok(hits) if !hits.is_empty() => (rag.prompt(question, &hits), hits),
         Ok(_) => {
             println!("  (No matching documents. Answering from general knowledge.)\n");
@@ -207,13 +207,25 @@ fn with_documents(rag: Option<&Rag>, question: &str) -> (String, Vec<Hit>) {
     }
 }
 
-pub const COMMANDS: &str = "/clear starts over, /exit quits, /sources /reindex /rag on|off for documents.";
+pub const COMMANDS: &str = "/help lists all commands, /clear starts over, /exit quits.";
+
+const HELP: &str = "  Commands:
+    /help          this list
+    /clear         start a new conversation (forgets the current one)
+    /exit          quit (/quit works too)
+    /sources       the excerpts behind the last answer, with their match scores
+    /library       what the built-in library and your documents contain
+    /reindex       re-read your documents in data/ after adding or changing files
+    /rag on|off    turn document and library search on or off (/rag alone shows which)
+";
 
 #[derive(Debug, PartialEq)]
 pub enum Cmd<'a> {
     Skip,
     Exit,
     Clear,
+    Help,
+    Library,
     Sources,
     Reindex,
     Rag(Option<bool>), // /rag alone shows whether it's on
@@ -230,6 +242,8 @@ pub fn parse(input: &str) -> Cmd<'_> {
     match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["/exit"] | ["/quit"] => Cmd::Exit,
         ["/clear"] => Cmd::Clear,
+        ["/help"] | ["/?"] | ["/commands"] => Cmd::Help,
+        ["/library"] => Cmd::Library,
         ["/sources"] => Cmd::Sources,
         ["/reindex"] => Cmd::Reindex,
         ["/rag"] => Cmd::Rag(None),
@@ -254,6 +268,7 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
     let stdin = io::stdin();
     let mut rag_on = true;
     let mut last: Vec<Hit> = vec![]; // excerpts behind the last answer, for /sources
+    let mut previous: Option<String> = None; // the last question, so a follow-up searches its topic too
     loop {
         print!("> ");
         let _ = io::stdout().flush();
@@ -267,20 +282,41 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
             Cmd::Clear => {
                 messages.truncate(1);
                 last.clear();
+                previous = None;
                 println!("  Conversation cleared.\n");
                 continue;
             }
-            Cmd::Unknown(c) => {
-                println!("  Unknown command {c}. Commands: {COMMANDS}\n");
+            Cmd::Help => {
+                println!("{HELP}");
                 continue;
             }
-            Cmd::Sources | Cmd::Reindex | Cmd::Rag(_) if rag.is_none() => {
+            Cmd::Unknown(c) => {
+                println!("  Unknown command {c}. /help lists the commands.\n");
+                continue;
+            }
+            Cmd::Sources | Cmd::Library | Cmd::Reindex | Cmd::Rag(_) if rag.is_none() => {
                 println!("  Documents (RAG) aren't running this launch; see the RAG line above for why.\n");
+                continue;
+            }
+            Cmd::Library => {
+                let r = rag.as_deref().expect("checked above");
+                let (files, chunks) = r.counts();
+                println!("  Your documents (data/): {files} file(s).");
+                let sources = r.library_sources();
+                if sources.is_empty() {
+                    println!("  No built-in library on this drive.");
+                } else {
+                    println!("  Built-in library: {chunks} excerpts from {} source(s):", sources.len());
+                    for s in sources {
+                        println!("    - {s}");
+                    }
+                }
+                println!("  Search is {}.\n", if rag_on { "on" } else { "off (/rag on turns it on)" });
                 continue;
             }
             Cmd::Sources => {
                 if last.is_empty() {
-                    println!("  The last answer used no excerpts from your documents.\n");
+                    println!("  The last answer used no excerpts (from your documents or the library).\n");
                 }
                 for (n, h) in last.iter().enumerate() {
                     println!("  [{}] {}  (score {:.2})", n + 1, h.label, h.score);
@@ -309,7 +345,8 @@ pub fn chat_loop(server: &Server, mut rag: Option<&mut Rag>, ctx: u32) {
             Cmd::Ask(q) => q,
         };
         // Excerpts go in this turn only; history keeps the plain question so context doesn't fill up.
-        let (content, hits) = with_documents(rag.as_deref().filter(|_| rag_on), input);
+        let (content, hits) = with_documents(rag.as_deref().filter(|_| rag_on), input, previous.as_deref());
+        previous = Some(input.to_string());
         let files: Vec<String> = hits.iter().map(|h| h.label.clone()).collect();
         last = hits;
         let turn = |messages: &[Value]| {
@@ -388,7 +425,10 @@ mod tests {
         assert_eq!(parse("/rag  On"), Cmd::Rag(Some(true)));
         assert_eq!(parse("/rag off"), Cmd::Rag(Some(false)));
         assert_eq!(parse("/rag maybe"), Cmd::Unknown("/rag maybe"));
-        assert_eq!(parse("/help"), Cmd::Unknown("/help"));
+        assert_eq!(parse("/help"), Cmd::Help);
+        assert_eq!(parse("/?"), Cmd::Help);
+        assert_eq!(parse("/Library"), Cmd::Library);
+        assert_eq!(parse("/helpme"), Cmd::Unknown("/helpme"));
     }
 
     #[test]

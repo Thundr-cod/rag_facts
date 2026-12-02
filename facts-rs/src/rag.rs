@@ -1,4 +1,4 @@
-﻿//! RAG over the user's documents in <drive>/data: find the embedding model, keep an index of
+//! RAG over the user's documents in <drive>/data: find the embedding model, keep an index of
 //! chunks + vectors in .system/rag/index.bin (the one thing facts saves, with consent), and pull
 //! the best-matching chunks into each question. Questions, prompts and retrieved chunks stay in
 //! memory only.
@@ -32,6 +32,11 @@ const TOP_K: usize = 5;
 // prefix): unrelated questions scored up to 0.48, real matches 0.56 and up (M3, .txt/.md). Re-checked
 // in M4 with a browser-printed PDF: matches 0.61-0.88, unrelated questions and near-misses up to 0.51.
 const MIN_SCORE: f32 = 0.52;
+
+/// The score cutoff: MIN_SCORE, or FACTS_MIN_SCORE while tuning it (scores show in /sources).
+fn min_score() -> f32 {
+    std::env::var("FACTS_MIN_SCORE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(MIN_SCORE)
+}
 const CHARS_PER_TOKEN: usize = 4; // English estimate; chunks are checked against the real tokenizer
 const BATCH: usize = 16;
 const MIN_MODEL_CTX: i64 = 64; // below this the chunker has no room to work (real models: 512+)
@@ -869,10 +874,10 @@ fn read_retrying(
 
 /// The best TOP_K chunks from the user's index and the library together: (chunk number, score),
 /// best first. Chunk numbers count the user's chunks first, then the library's.
-fn best(user: &Index, library: &Index, dim: usize, q: &[f32]) -> Vec<(usize, f32)> {
+fn best(user: &Index, library: &Index, dim: usize, q: &[f32], min: f32) -> Vec<(usize, f32)> {
     let n = user.chunks.len();
-    let mut hits = top_k(&user.vectors, dim, q, TOP_K, MIN_SCORE);
-    hits.extend(top_k(&library.vectors, dim, q, TOP_K, MIN_SCORE).into_iter().map(|(c, s)| (n + c, s)));
+    let mut hits = top_k(&user.vectors, dim, q, TOP_K, min);
+    hits.extend(top_k(&library.vectors, dim, q, TOP_K, min).into_iter().map(|(c, s)| (n + c, s)));
     hits.sort_by(|a, b| b.1.total_cmp(&a.1));
     hits.truncate(TOP_K);
     hits
@@ -1026,15 +1031,56 @@ impl Rag {
     }
 
     /// Best excerpts for a question from the user's index, the library and the library on disk,
-    /// best first.
-    pub fn search(&self, question: &str) -> Result<Vec<Hit>, String> {
-        // Keep the question within the model's input limit.
-        let mut end = question.len().min(self.model.target_tokens() * CHARS_PER_TOKEN);
-        while !question.is_char_boundary(end) {
-            end -= 1;
+    /// best first. With the previous question, it also searches for both together, so a follow-up
+    /// ("what if I have no match?") finds the topic it follows up on; the best of both searches win.
+    pub fn search(&self, question: &str, previous: Option<&str>) -> Result<Vec<Hit>, String> {
+        // Keep the text within the model's input limit.
+        let max = self.model.target_tokens() * CHARS_PER_TOKEN;
+        let clip = |s: &str| -> String {
+            let mut end = s.len().min(max);
+            while !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}{}", self.model.query_prefix(), &s[..end])
+        };
+        let mut texts = vec![clip(question)];
+        if let Some(p) = previous.filter(|p| !p.trim().is_empty()) {
+            texts.push(clip(&format!("{question}\n{p}")));
         }
-        let q = embed(&self.server, &[format!("{}{}", self.model.query_prefix(), &question[..end])])?.pop().unwrap_or_default();
-        let mut hits: Vec<Hit> = best(&self.index, &self.library, self.model.dim, &q)
+        let min = min_score();
+        let mut hits = vec![];
+        for q in embed(&self.server, &texts)? {
+            hits.extend(self.search_one(&q, min));
+        }
+        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut uniq: Vec<Hit> = vec![];
+        for h in hits {
+            if !uniq.iter().any(|u| u.label == h.label && u.text == h.text) {
+                uniq.push(h);
+            }
+        }
+        uniq.truncate(TOP_K);
+        Ok(uniq)
+    }
+
+    /// The source names behind the library, for /library: built-in files, then the library on disk.
+    pub fn library_sources(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.library.files.iter().map(|f| format!("library/{}", f.path)).collect();
+        if let Some(s) = &self.shelf {
+            out.extend(s.meta.sources.iter().map(|src| src.title.clone()));
+        }
+        out
+    }
+
+    /// The user's document count and the library chunk count, for /library.
+    pub fn counts(&self) -> (usize, u64) {
+        let files = self.index.chunks.iter().map(|c| c.file).collect::<std::collections::HashSet<_>>().len();
+        (files, self.library.chunks.len() as u64 + self.shelf.as_ref().map_or(0, |s| s.meta.chunks))
+    }
+
+    /// Best excerpts for one query vector, best first.
+    fn search_one(&self, q: &[f32], min: f32) -> Vec<Hit> {
+        let mut hits: Vec<Hit> = best(&self.index, &self.library, self.model.dim, q, min)
             .into_iter()
             .map(|(c, score)| {
                 let (index, i, _) = locate(&self.index, &self.library, c);
@@ -1042,7 +1088,7 @@ impl Rag {
             })
             .collect();
         if let Some(shelf) = &self.shelf {
-            let found = shelf.search(&q, TOP_K, MIN_SCORE).and_then(|ids| {
+            let found = shelf.search(q, TOP_K, min).and_then(|ids| {
                 ids.into_iter()
                     .map(|(id, score)| shelf.chunk(id).map(|r| Hit { score, label: shelf.label(&r), text: r.text }))
                     .collect::<std::io::Result<Vec<Hit>>>()
@@ -1053,15 +1099,15 @@ impl Rag {
                 Err(e) => println!("  [WARNING] The library on disk could not be read ({e})."),
             }
         }
-        hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-        hits.truncate(TOP_K);
-        Ok(hits)
+        hits
     }
 
     /// The user message for this turn: tagged excerpts, then the question.
     pub fn prompt(&self, question: &str, hits: &[Hit]) -> String {
+        // Search always returns its best matches, so some excerpts are off topic: the model is told
+        // to skip them silently instead of describing them.
         let mut s = String::from(
-            "Answer the question using the excerpts from documents below. Cite the excerpts you use by their tags, like [1], at the end of each sentence that uses them. If the excerpts don't contain the answer, say so, then answer from general knowledge.\n\n",
+            "Excerpts from documents that may help are below. Use the ones that answer the question and cite them by their tags, like [1], at the end of each sentence that uses them. Ignore excerpts that don't help, and don't mention or describe them. If none of them answer the question, answer from general knowledge without citations.\n\n",
         );
         for (n, h) in hits.iter().enumerate() {
             s.push_str(&format!("[{}] {}\n{}\n\n", n + 1, h.label, h.text));
@@ -1402,14 +1448,14 @@ mod tests {
         lib.files = vec![f("guide.pdf")];
         lib.chunks = vec![Chunk { page: 3, ..chunk(0, "theirs") }];
         lib.vectors = vec![1.0, 0.0];
-        let hits = best(&user, &lib, 2, &[1.0, 0.0]);
+        let hits = best(&user, &lib, 2, &[1.0, 0.0], MIN_SCORE);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![2, 0], "library first (better score), unrelated dropped");
         assert_eq!(label(&user, &lib, 2), "library/guide.pdf p.3");
         assert_eq!(label(&user, &lib, 0), "notes.md");
         assert_eq!(locate(&user, &lib, 2).0.chunks[0].text, "theirs");
         // No user documents: library chunks are numbered from 0.
         let none = Index::new(&m);
-        assert_eq!(best(&none, &lib, 2, &[1.0, 0.0]), vec![(0, 1.0)]);
+        assert_eq!(best(&none, &lib, 2, &[1.0, 0.0], MIN_SCORE), vec![(0, 1.0)]);
         assert_eq!(label(&none, &lib, 0), "library/guide.pdf p.3");
     }
 

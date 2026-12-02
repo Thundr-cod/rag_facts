@@ -372,6 +372,7 @@ pub struct Cfg {
     pub check_queries: usize,
     pub target_recall: f32,
     pub stop_after_steps: Option<usize>, // tests: simulate a stop
+    pub recheck: bool, // a finished build: redo only the quality check and reinstall meta.bin
 }
 
 impl Cfg {
@@ -392,6 +393,7 @@ impl Cfg {
             check_queries: 200,
             target_recall: 0.95,
             stop_after_steps: None,
+            recheck: false,
         }
     }
     fn settings(&self) -> String {
@@ -575,6 +577,15 @@ pub fn build(
         }
         Some(old) if *old == inputs => println!("  Resuming: {}", describe(&p)),
         Some(old) => return Err(changed(old, &inputs, work)),
+    }
+    if cfg.recheck {
+        if p.stage != Stage::Done {
+            return Err("FACTS_IVF_RECHECK needs a finished build; run without it to finish this one first.".into());
+        }
+        // Only meta.bin (the number of groups read) changes; the big files on the drive stay.
+        p.stage = Stage::Check;
+        p.copied = FILES.iter().filter(|f| **f != "meta.bin").map(|f| f.to_string()).collect();
+        save_progress(work, &p)?;
     }
     let mut emb: Option<Box<dyn Embedder>> = None;
     let mut embedder = |emb: &mut Option<Box<dyn Embedder>>| -> Result<(), String> {
@@ -1169,7 +1180,7 @@ fn stage_check(work: &Path, p: &mut Progress, sources: &[Source], emb: &dyn Embe
     let truth = exact(work, model.dim, p.chunks, &queries, K)?;
     p.recall.clear();
     let mut pick = None;
-    for nprobe in [4usize, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256] {
+    for nprobe in [4usize, 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512] {
         let nprobe = nprobe.min(p.nlist);
         if p.recall.last().is_some_and(|r| r.0 == nprobe) {
             break;
@@ -1308,6 +1319,7 @@ mod tests {
             check_queries: 10,
             target_recall: 0.95,
             stop_after_steps: None,
+            recheck: false,
         }
     }
 
@@ -1421,6 +1433,23 @@ mod tests {
         }
         // Running again when done changes nothing.
         assert!(matches!(run(&data, &work2, &dest2, &cfg()).unwrap(), Outcome::Done(_)));
+        assert_eq!(fs::read(dest1.join("meta.bin")).unwrap(), fs::read(dest2.join("meta.bin")).unwrap());
+        // A re-check with a stricter target reads more groups; only meta.bin is rewritten.
+        let lists_time = fs::metadata(dest2.join("lists.bin")).unwrap().modified().unwrap();
+        let before: Meta = bincode::deserialize(&fs::read(dest2.join("meta.bin")).unwrap()).unwrap();
+        let mut c = cfg();
+        c.recheck = true;
+        c.target_recall = 1.01; // never reached: ends on the largest group count tried
+        assert!(matches!(run(&data, &work2, &dest2, &c).unwrap(), Outcome::Done(_)));
+        let after: Meta = bincode::deserialize(&fs::read(dest2.join("meta.bin")).unwrap()).unwrap();
+        assert!(after.nprobe >= before.nprobe && after.nprobe == after.nlist.min(512), "{} -> {}", before.nprobe, after.nprobe);
+        assert_eq!(fs::metadata(dest2.join("lists.bin")).unwrap().modified().unwrap(), lists_time, "big files not copied again");
+        let mut c = cfg();
+        c.recheck = true;
+        c.stop_after_steps = Some(1);
+        let (work3, dest3) = (root.join("w3"), root.join("d3"));
+        let err = run(&data, &work3, &dest3, &c).err().unwrap();
+        assert!(err.contains("finished build"), "{err}");
 
         // Search: every chunk's own vector finds it, with readable labels.
         let shelf = Shelf::open(&dest1, &model()).unwrap();

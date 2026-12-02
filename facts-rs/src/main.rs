@@ -399,6 +399,8 @@ fn build_ivf(system_dir: &Path, engine: &Path, data: &Path, work: &Path) -> Resu
     if let Ok(n) = std::env::var("FACTS_IVF_STOP_AFTER") {
         cfg.stop_after_steps = n.trim().parse().ok(); // benchmarking: stop after this many checkpoints
     }
+    // A finished build: redo the quality check (e.g. after more group counts were added to it).
+    cfg.recheck = std::env::var("FACTS_IVF_RECHECK").is_ok_and(|v| v.trim() == "1");
     println!("  Building the library on disk from {}", data.display());
     println!("  Work folder: {} (Ctrl+C stops; run again to continue)", work.display());
     println!(
