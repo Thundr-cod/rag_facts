@@ -36,6 +36,8 @@ Visit [opensourceeverything.io](https://opensourceeverything.io), plug in and go
    - **Mac:** `MacLaunch.command` (Apple Silicon and Intel both supported)
    - **Linux:** `Launch facts (Linux)` (double-click) or `LinuxLaunch.sh` (terminal)
 
+   Or from a terminal in any folder, type the path to `run` on the drive: `E:\facts\run` on Windows (your drive's letter), `/Volumes/facts/run.sh` on Mac, `/media/$USER/facts/run.sh` on Linux. Options go after it (`E:\facts\run --ram-index`). The double-click launchers above just call `run.cmd` / `run.sh` and keep the window open.
+
 ### Required Downloads (Not Included — Too Large for Git)
 
 The model files (~7.2 GB total) go in the `.system/` folder:
@@ -158,9 +160,11 @@ Thinking mode is OFF for fast, direct answers. It and the context size are set i
 
 ```
 facts (v1.5)/
-├── WindowsLaunch.bat              # Windows launcher (starts .system/facts-windows.exe)
-├── MacLaunch.command              # Mac launcher (clears quarantine, starts facts-macos)
-├── LinuxLaunch.sh                 # Linux launcher (starts facts-linux)
+├── WindowsLaunch.bat              # Windows launcher (calls run.cmd, keeps the window open)
+├── MacLaunch.command              # Mac launcher (calls run.sh)
+├── LinuxLaunch.sh                 # Linux launcher (calls run.sh, keeps the window open)
+├── run.cmd                        # Windows terminal launch: E:\facts\run (does the cleanup, starts facts-windows.exe)
+├── run.sh                         # Mac/Linux terminal launch (does the cleanup, starts facts-macos / facts-linux)
 ├── facts-rs/                      # Source of the facts launcher (Rust)
 ├── data/                          # Your .txt / .md / .pdf documents for RAG (created at first launch)
 ├── Launch facts (Linux)           # Linux launcher (double-click ELF)

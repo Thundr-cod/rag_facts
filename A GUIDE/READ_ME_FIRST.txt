@@ -160,8 +160,12 @@ license texts are included on this drive.
                   for you, since most Linux file managers
                   refuse to double-click .sh scripts directly.)
 
-                  Power users / terminal preferred? Run
-                  instead: bash LinuxLaunch.sh
+  FROM A TERMINAL (any folder): type the path to "run" on
+  the drive, plus any options:
+    Windows:  E:\facts\run          (use your drive's letter)
+    Mac:      /Volumes/facts/run.sh
+    Linux:    /media/$USER/facts/run.sh
+  ("sh run.sh" works too if the drive lost the run permission.)
 
 
   ~~ THE FIRST BOOT WILL TAKE A WHILE! ~~
@@ -348,8 +352,9 @@ license texts are included on this drive.
   WindowsLaunch.bat      Windows launcher (double-click to start)
   MacLaunch.command      Mac launcher (double-click to start)
   Launch facts (Linux)   Linux launcher (double-click to start)
-  LinuxLaunch.sh         Linux launcher (run via terminal — for
-                         advanced users who prefer the script)
+  LinuxLaunch.sh         Linux launcher (keeps the window open)
+  run.cmd                Windows, from a terminal: E:\facts\run
+  run.sh                 Mac and Linux, from a terminal
   A GUIDE/               This README + per-platform troubleshooting
     READ_ME_FIRST.txt    This file
     TROUBLESHOOT_WIN.txt   Windows troubleshooting guide
