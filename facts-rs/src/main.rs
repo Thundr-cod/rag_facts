@@ -132,6 +132,10 @@ fn fail(msg: &str) -> ! {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some(rag::PDF_CHILD) {
+        rag::pdf_child(); // facts reading one PDF for its parent (see rag::pdf_pages)
+        return;
+    }
     if std::env::args().any(|a| a == "--version" || a == "-V") {
         println!("facts {}", env!("CARGO_PKG_VERSION"));
         return;
@@ -255,19 +259,18 @@ fn main() {
     println!("  Choosing the best model for this PC...");
     println!("  [First launch on a new PC benchmarks each model, ~30-90 sec each. It is not frozen.]");
     let host = System::host_name().unwrap_or_else(|| "this-pc".into());
-    // Usable memory: RAM minus ~2 GB for the OS, plus NVIDIA VRAM. Macs share RAM with the GPU and
-    // the old launcher sized to FREE memory there, so a busy Mac picks a smaller model on purpose.
-    // shortcut: that Mac choice is cached like any other; delete .model-choice-*.txt to re-pick.
-    let budget = match plat {
-        Platform::MacArm | Platform::MacIntel => (ram_gb - 2.0).min(avail_gb),
-        _ => ram_gb - 2.0 + picker::nvidia_vram_gb(),
-    };
+    // Usable memory: RAM minus ~2 GB for the OS, plus dedicated VRAM. Macs share RAM with the GPU
+    // and the old launcher sized to FREE memory there, so a busy Mac picks a smaller model on
+    // purpose, for this launch only (picker::pick doesn't cache a pick that free memory limited).
+    let mac = matches!(plat, Platform::MacArm | Platform::MacIntel);
+    let full = if mac { ram_gb - 2.0 } else { ram_gb - 2.0 + picker::vram_gb() };
+    let budget = if mac { full.min(avail_gb) } else { full };
     // The embedding server runs next to the chat model, so its memory comes off the budget.
-    let budget = match &rag_plan {
-        rag::Plan::On(docs) => budget - docs.model.need_gb() - rerank::need_gb(&system_dir),
-        rag::Plan::Off(_) => budget,
+    let rag_gb = match &rag_plan {
+        rag::Plan::On(docs) => docs.model.need_gb() + rerank::need_gb(&system_dir),
+        rag::Plan::Off(_) => 0.0,
     };
-    let pick = picker::pick(&system_dir, &engine, budget, ctx, &host, plat == Platform::MacIntel)
+    let pick = picker::pick(&system_dir, &engine, (budget - rag_gb, full - rag_gb), ctx, &host, plat == Platform::MacIntel)
         .unwrap_or_else(|e| fail(&e));
     let name = pick.path.file_name().unwrap_or_default().to_string_lossy();
     if pick.tps > 0.0 {
