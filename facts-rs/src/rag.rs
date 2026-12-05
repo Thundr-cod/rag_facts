@@ -308,11 +308,19 @@ fn open_vault(root: &Path, system_dir: &Path, vault: Option<Vault>) -> Result<Va
     Ok(v)
 }
 
+/// On a launch without RAG: asks for the passphrase to encrypt the new documents in data/.
+fn vault_new_docs(root: &Path, system_dir: &Path) {
+    println!("  data/ has new documents that aren't encrypted yet.");
+    match vault::ask_unlock(system_dir, "leave them unencrypted for now") {
+        Ok(v) => v.absorb(&data_dir(root)).iter().for_each(|w| println!("  [WARNING] {w}")),
+        Err(_) => println!("  They stay unencrypted in data/ until a launch with the passphrase."),
+    }
+}
+
 /// Decides whether RAG runs this launch. Asks for consent before the first saved index (and then
 /// whether to encrypt); with `ram_only` (--ram-index) nothing is saved, so there's nothing to
-/// consent to. With encryption on, asks for the passphrase.
-// shortcut: with encryption on, new files in data/ are only vaulted on launches where RAG runs
-// (not when RAM or the embedding model is missing).
+/// consent to. With encryption on, asks for the passphrase, also when RAG can't run (low RAM, no
+/// embedding model) but data/ has new files, so they don't sit there unencrypted.
 pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan {
     let data = data_dir(root);
     let _ = fs::create_dir_all(&data); // so users can see where documents go
@@ -327,12 +335,19 @@ pub fn plan(root: &Path, system_dir: &Path, ram_gb: f64, ram_only: bool) -> Plan
     if no_user_docs && no_library {
         return Plan::Off("no .txt, .md or .pdf files in data/".into());
     }
+    // RAG can't run: still move new documents into the vault.
+    let off = |why: String| {
+        if encrypted && !scan(&data).is_empty() {
+            vault_new_docs(root, system_dir);
+        }
+        Plan::Off(why)
+    };
     if ram_gb < MIN_RAM_GB {
-        return Plan::Off(format!("needs 8 GB RAM, this PC has {ram_gb:.0} GB"));
+        return off(format!("needs 8 GB RAM, this PC has {ram_gb:.0} GB"));
     }
     let model = match find_model(system_dir) {
         Ok(m) => m,
-        Err(e) => return Plan::Off(e),
+        Err(e) => return off(e),
     };
     if no_user_docs {
         return Plan::On(Docs { model, files: vec![], vault: None, user_docs: false, library });
@@ -707,12 +722,38 @@ pub struct Hit {
     pub text: String,
 }
 
+/// A text file's contents: UTF-8, UTF-16 with a byte-order mark (Notepad's "Unicode"), and
+/// anything else as Windows-1252 (older Windows editors; covers Latin-1 too).
+fn decode_text(b: &[u8]) -> String {
+    let utf16 = |be: bool| {
+        let units = b[2..].chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+        char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect()
+    };
+    match b {
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        [0xFF, 0xFE, ..] => utf16(false),
+        [0xFE, 0xFF, ..] => utf16(true),
+        _ => match std::str::from_utf8(b) {
+            Ok(s) => s.to_string(),
+            Err(_) => b.iter().map(|&c| cp1252(c)).collect(),
+        },
+    }
+}
+
+/// Windows-1252 byte to char: Latin-1 except 0x80-0x9F (curly quotes, dashes, euro...).
+fn cp1252(c: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}', 'Ž', '\u{8F}',
+        '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9D}', 'ž', 'Ÿ',
+    ];
+    if (0x80..0xA0).contains(&c) { HIGH[(c - 0x80) as usize] } else { c as char }
+}
+
 /// A file's text as (page, text): one entry with page 0 for .txt / .md, one per page for PDFs.
 /// Err is the reason the file is skipped.
 fn read_text(name: &str, bytes: Plain) -> Result<Vec<(u32, String)>, String> {
     if !name.to_lowercase().ends_with(".pdf") {
-        // shortcut: non-UTF-8 text (e.g. Windows-1252) is read lossily, not skipped.
-        return Ok(vec![(0, String::from_utf8_lossy(&bytes).into_owned())]);
+        return Ok(vec![(0, decode_text(&bytes))]);
     }
     let pages = pdf_pages(bytes)?;
     if pages.iter().all(|p| p.trim().is_empty()) {
@@ -721,17 +762,67 @@ fn read_text(name: &str, bytes: Plain) -> Result<Vec<(u32, String)>, String> {
     Ok(pages.into_iter().zip(1..).map(|(t, n)| (n, t)).filter(|(_, t)| !t.trim().is_empty()).collect())
 }
 
-/// PDF text per page. Runs on its own thread with a large stack so a broken or hostile PDF that
-/// makes the parser panic or recurse deeply skips that file instead of ending the launch, and one
-/// that makes it loop is skipped after PDF_TIMEOUT.
-// shortcut: a timed-out parser thread can't be stopped; it keeps one CPU core busy until facts exits.
+/// PDF text per page. Parsed in a child copy of facts (`facts --pdf-text`), so a broken or hostile
+/// PDF that makes the parser crash, overflow its stack or loop only skips that file: a child that
+/// is still busy after PDF_TIMEOUT is killed. The bytes go through a pipe, never to disk.
 pub fn pdf_pages(bytes: Plain) -> Result<Vec<String>, String> {
-    pdf_pages_within(bytes, PDF_TIMEOUT)
+    // Tests run inside the test binary, which has no --pdf-text: parse in-process there.
+    if cfg!(test) {
+        return pdf_in_thread(bytes).map_err(|e| format!("could not read this PDF ({e})"));
+    }
+    let mut cmd = std::process::Command::new(std::env::current_exe().map_err(|e| format!("could not read this PDF ({e})"))?);
+    cmd.arg(PDF_CHILD);
+    let out = run_with_timeout(cmd, bytes, PDF_TIMEOUT).map_err(|e| format!("could not read this PDF ({e})"))?;
+    serde_json::from_str::<Result<Vec<String>, String>>(&out)
+        .unwrap_or_else(|_| Err("the PDF reader crashed on this file".into()))
+        .map_err(|e| format!("could not read this PDF ({e})"))
+}
+
+/// The hidden option that runs facts as the PDF reader (see pdf_pages).
+pub const PDF_CHILD: &str = "--pdf-text";
+
+/// `facts --pdf-text`: PDF bytes on stdin, the pages (or the error) as JSON on stdout.
+pub fn pdf_child() {
+    let mut bytes = Zeroizing::new(vec![]);
+    let r = io::Read::read_to_end(&mut io::stdin(), &mut bytes).map_err(|e| e.to_string()).and_then(|_| pdf_in_thread(bytes));
+    print!("{}", serde_json::to_string(&r).unwrap_or_default());
+}
+
+/// Runs `cmd` with `input` on stdin and returns its stdout; kills it after `limit`.
+fn run_with_timeout(mut cmd: std::process::Command, input: Plain, limit: std::time::Duration) -> Result<String, String> {
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?;
+    // Write and read on threads so neither full pipe can stall the other side.
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
+    let mut stdout = child.stdout.take().ok_or("no stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = io::Read::read_to_string(&mut stdout, &mut s);
+        s
+    });
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("still not done after {} s", limit.as_secs()));
+            }
+        }
+    }
+    let _ = writer.join();
+    reader.join().map_err(|_| "reader failed".to_string())
 }
 
 const PDF_THREAD: &str = "facts-pdf";
 
-fn pdf_pages_within(bytes: Plain, limit: std::time::Duration) -> Result<Vec<String>, String> {
+/// Parses on a thread with a large stack (deeply nested PDFs) and turns a parser panic into Err.
+fn pdf_in_thread(bytes: Plain) -> Result<Vec<String>, String> {
     static QUIET: std::sync::Once = std::sync::Once::new();
     QUIET.call_once(|| {
         // PDF reader panics are shown as a skip warning instead; every other panic as usual.
@@ -742,19 +833,13 @@ fn pdf_pages_within(bytes: Plain, limit: std::time::Duration) -> Result<Vec<Stri
             }
         }));
     });
-    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(PDF_THREAD.into())
         .stack_size(64 << 20)
-        .spawn(move || {
-            let pages = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pdf_extract::extract_text_from_mem_by_pages(&bytes).map_err(|e| e.to_string())));
-            let _ = tx.send(pages.unwrap_or_else(|_| Err("the PDF reader crashed on this file".into())));
-        })
-        .map_err(|e| format!("could not read this PDF ({e})"))?;
-    match rx.recv_timeout(limit) {
-        Ok(r) => r.map_err(|e| format!("could not read this PDF ({e})")),
-        Err(_) => Err(format!("could not read this PDF (still not done after {} s)", limit.as_secs())),
-    }
+        .spawn(move || pdf_extract::extract_text_from_mem_by_pages(&bytes).map_err(|e| e.to_string()))
+        .map_err(|e| e.to_string())?
+        .join()
+        .unwrap_or_else(|_| Err("the PDF reader crashed on this file".into()))
 }
 
 /// A new index holding the chunks, vectors and skip notes of every unchanged file, renumbered to
@@ -1438,6 +1523,33 @@ mod tests {
         }
         out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objs.len() + 1).bytes());
         out
+    }
+
+    #[test]
+    fn text_files_in_other_encodings() {
+        assert_eq!(decode_text("Zoë – “ok”".as_bytes()), "Zoë – “ok”");
+        assert_eq!(decode_text(b"\xEF\xBB\xBFbom"), "bom");
+        assert_eq!(decode_text(b"Zo\xEB \x96 \x93ok\x94 \x80"), "Zoë – “ok” €", "Windows-1252");
+        let le: Vec<u8> = [0xFF, 0xFE].into_iter().chain("Zoë".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xFE, 0xFF].into_iter().chain("Zoë".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!((decode_text(&le), decode_text(&be)), ("Zoë".into(), "Zoë".into()));
+    }
+
+    #[test]
+    fn stuck_child_is_killed() {
+        let mut cmd = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" });
+        cmd.args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"][..] });
+        let start = std::time::Instant::now();
+        let r = run_with_timeout(cmd, Zeroizing::new(vec![]), std::time::Duration::from_secs(1));
+        assert!(r.unwrap_err().contains("still not done"));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "killed, not waited for");
+
+        let mut cat = std::process::Command::new(if cfg!(windows) { "findstr" } else { "cat" });
+        if cfg!(windows) {
+            cat.arg("^");
+        }
+        let out = run_with_timeout(cat, Zeroizing::new(b"piped".to_vec()), std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(out.trim(), "piped");
     }
 
     #[test]

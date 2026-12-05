@@ -16,8 +16,26 @@ const MIN_TPS: f64 = 5.0; // below this, chat is slower than reading speed
 pub struct Model {
     pub name: String,
     pub path: PathBuf,
-    pub gb: f64,
+    pub gb: f64, // all parts of a split model together
+    /// KV cache bytes per token of context, from the GGUF header (None: header unreadable).
+    pub kv_bytes: Option<f64>,
 }
+
+/// KV cache bytes per token: K and V (f16) for each attention layer. Hybrid models (Qwen3.5)
+/// put attention on every `full_attention_interval`-th layer; the rest keep a fixed-size state.
+pub fn kv_bytes(h: &crate::model_header::Header) -> Option<f64> {
+    let layers = h.arch_int("block_count")?;
+    let attn_layers = layers / h.arch_int("full_attention_interval").unwrap_or(1).max(1);
+    let heads = h.arch_int("attention.head_count")?;
+    // A per-layer head_count_kv is an array, which the header reader skips: count every head then.
+    let kv_heads = h.arch_int("attention.head_count_kv").unwrap_or(heads);
+    let k = h.arch_int("attention.key_length").or_else(|| Some(h.arch_int("embedding_length")? / heads.max(1)))?;
+    let v = h.arch_int("attention.value_length").unwrap_or(k);
+    Some((attn_layers * kv_heads * (k + v) * 2) as f64)
+}
+
+/// KV bytes per token of Qwen3.5-4B, the model the 0.14 GB per 1K context was measured on.
+const REF_KV_BYTES: f64 = 32768.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Device {
@@ -47,16 +65,17 @@ pub struct Pick {
     pub tps: f64, // 0 = not measured this launch
 }
 
-/// GB a model needs: weights + KV cache for the context + ~0.5 GB runtime.
-// shortcut: KV is scaled from Qwen3.5-4B (~0.14 GB per 1K context per 4.5 GB of weights); real KV
-// depends on the architecture, so the benchmark is the real judge. Upgrade: read the GGUF header.
-pub fn need_gb(file_gb: f64, ctx: u32) -> f64 {
-    file_gb + (ctx as f64 / 1024.0) * 0.14 * (file_gb / 4.5) + 0.5
+/// GB a model needs: weights + context memory + ~0.5 GB runtime. Context memory was measured at
+/// ~0.14 GB per 1K context on Qwen3.5-4B (KV cache plus the compute buffers that grow with it) and
+/// is scaled by the model's KV size from its header. Without a header it scales by file size.
+pub fn need_gb(m: &Model, ctx: u32) -> f64 {
+    let scale = m.kv_bytes.map_or(m.gb / 4.5, |kv| kv / REF_KV_BYTES);
+    m.gb + (ctx as f64 / 1024.0) * 0.14 * scale + 0.5
 }
 
 /// Models that fit, biggest first.
 pub fn select_candidates(models: &[Model], budget_gb: f64, ctx: u32) -> Vec<&Model> {
-    let mut fit: Vec<&Model> = models.iter().filter(|m| need_gb(m.gb, ctx) <= budget_gb).collect();
+    let mut fit: Vec<&Model> = models.iter().filter(|m| need_gb(m, ctx) <= budget_gb).collect();
     fit.sort_by(|a, b| b.gb.total_cmp(&a.gb));
     fit
 }
@@ -134,20 +153,42 @@ fn bench(bench_exe: &Path, model: &Path, ngl: &str) -> Option<f64> {
     parse_tps(&reader.join().ok()?)
 }
 
+/// For a split model's part (`name-00002-of-00003.gguf`): (`name`, part number).
+pub fn split_part(file: &str) -> Option<(&str, u32)> {
+    let stem = file.get(..file.len().checked_sub(5)?)?; // ".gguf"
+    let (rest, of) = stem.rsplit_once("-of-")?;
+    let (base, part) = rest.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(part) && digits(of)).then(|| (base, part.parse().unwrap()))
+}
+
+/// Models in .system. A split model is listed once, by its first part (the one llama.cpp is
+/// given), with the size of all its parts.
 pub fn list_models(system_dir: &Path) -> Vec<Model> {
-    // shortcut: split models (name-00001-of-00003.gguf) are sized per part. Upgrade if anyone ships them.
     let Ok(entries) = fs::read_dir(system_dir) else { return vec![] };
-    entries
+    let files: Vec<(String, PathBuf, u64)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let lower = name.to_lowercase();
             let meta = e.metadata().ok()?;
-            (meta.is_file() && lower.ends_with(".gguf") && !lower.contains("mmproj")).then(|| Model {
-                gb: meta.len() as f64 / 1_073_741_824.0,
-                path: e.path(),
-                name,
-            })
+            (meta.is_file() && lower.ends_with(".gguf") && !lower.contains("mmproj")).then(|| (name, e.path(), meta.len()))
+        })
+        .collect();
+    files
+        .iter()
+        .filter(|(name, ..)| split_part(name).is_none_or(|(_, n)| n == 1))
+        .map(|(name, path, len)| {
+            let bytes = match split_part(name) {
+                Some((base, _)) => files.iter().filter(|(n, ..)| split_part(n).is_some_and(|(b, _)| b == base)).map(|f| f.2).sum(),
+                None => *len,
+            };
+            Model {
+                name: name.clone(),
+                path: path.clone(),
+                gb: bytes as f64 / 1_073_741_824.0,
+                kv_bytes: crate::model_header::read_header(path).ok().as_ref().and_then(kv_bytes),
+            }
         })
         .collect()
 }
@@ -179,15 +220,50 @@ pub fn parse_pick(line: &str, system_dir: &Path) -> Option<Pick> {
     Some(Pick { path: system_dir.join(name), device, tps: f[3].parse().ok()? })
 }
 
-/// NVIDIA VRAM in GB, 0 when there is none (-ngl auto spills what doesn't fit into RAM).
-// shortcut: AMD/Intel VRAM isn't read, so those count as RAM-only (on Apple Silicon RAM is the VRAM).
-pub fn nvidia_vram_gb() -> f64 {
-    Command::new("nvidia-smi")
+/// Dedicated VRAM of the biggest GPU in GB, 0 when there is none (-ngl auto spills what doesn't
+/// fit into RAM). NVIDIA from nvidia-smi; AMD and Intel from the Windows display-driver registry
+/// or Linux amdgpu sysfs. Not called on Macs (on Apple Silicon RAM is the VRAM).
+pub fn vram_gb() -> f64 {
+    let nvidia = Command::new("nvidia-smi")
         .args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"])
         .output()
         .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next()?.trim().parse::<f64>().ok())
-        .map_or(0.0, |mib| mib / 1024.0)
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse::<f64>().ok()).reduce(f64::max))
+        .map(|mib| mib / 1024.0);
+    // nvidia-smi is exact for NVIDIA cards; the registry rounds and would count them twice.
+    nvidia.unwrap_or_else(|| other_vram_bytes() as f64 / 1_073_741_824.0)
+}
+
+#[cfg(windows)]
+fn other_vram_bytes() -> u64 {
+    let out = Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+            "/s",
+            "/v",
+            "HardwareInformation.qwMemorySize",
+        ])
+        .output();
+    out.map_or(0, |o| max_reg_qword(&String::from_utf8_lossy(&o.stdout)))
+}
+
+#[cfg(not(windows))]
+fn other_vram_bytes() -> u64 {
+    // amdgpu: /sys/class/drm/card0/device/mem_info_vram_total holds the bytes.
+    fs::read_dir("/sys/class/drm").into_iter().flatten().flatten()
+        .filter_map(|e| fs::read_to_string(e.path().join("device/mem_info_vram_total")).ok()?.trim().parse().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Biggest `REG_QWORD 0x...` value in `reg query` output.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn max_reg_qword(out: &str) -> u64 {
+    out.lines()
+        .filter_map(|l| u64::from_str_radix(l.split("REG_QWORD").nth(1)?.trim().trim_start_matches("0x"), 16).ok())
+        .max()
+        .unwrap_or(0)
 }
 
 /// A stable id for this computer that doesn't reveal its name: FNV-1a of the host name, in hex.
@@ -199,7 +275,11 @@ pub fn pc_id(host: &str) -> String {
 
 /// `budget` = usable GB for model + context. `prefer_small` benches smallest first (Intel Macs:
 /// CPU-only, where Q8 pushes a 16 GB Mac into swap, so the old launcher always used Q4).
-pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &str, prefer_small: bool) -> Result<Pick, String> {
+/// `budgets` = (now, full): a Mac sizes to free memory now, below its full budget. When that cut
+/// rules out a model, the pick is used this launch but not cached, so a Mac that was busy once
+/// isn't held to a small model. A cached pick that doesn't fit the budget now is picked again.
+pub fn pick(system_dir: &Path, engine_dir: &Path, budgets: (f64, f64), ctx: u32, host: &str, prefer_small: bool) -> Result<Pick, String> {
+    let (budget, full) = budgets;
     let models = list_models(system_dir);
     if models.is_empty() {
         return Err("No .gguf model files found in the .system folder.".into());
@@ -216,13 +296,15 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
     if let Ok(text) = fs::read_to_string(&cache_file) {
         let mut lines = text.lines();
         if lines.next() == Some(sig.as_str()) {
-            if let Some(p) = lines.next().and_then(|l| parse_pick(l, system_dir)).filter(|p| p.path.exists()) {
+            if let Some(p) = lines.next().and_then(|l| parse_pick(l, system_dir))
+                .filter(|p| models.iter().any(|m| m.path == p.path && need_gb(m, ctx) <= budget)) {
                 return Ok(p);
             }
         }
     }
 
     let mut cands = select_candidates(&models, budget, ctx);
+    let remember = cands.len() == select_candidates(&models, full, ctx).len();
     if prefer_small {
         cands.reverse();
     }
@@ -230,7 +312,7 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
         let small = models.iter().min_by(|a, b| a.gb.total_cmp(&b.gb)).unwrap();
         return Err(format!(
             "Every model is too big for this PC. The smallest ({}) needs about {:.1} GB, this PC has about {budget:.1} GB usable. Add a smaller model (for example a Q4_K_M of a 1-4B model).",
-            small.name, need_gb(small.gb, ctx)
+            small.name, need_gb(small, ctx)
         ));
     }
 
@@ -251,7 +333,7 @@ pub fn pick(system_dir: &Path, engine_dir: &Path, budget: f64, ctx: u32, host: &
         if tps >= MIN_TPS {
             let line = format!("OK|{}|{}|{tps}|{other}", m.name, device.label());
             // Only cache when both devices were measured; a one-sided result may be a transient failure.
-            if other > 0.0 {
+            if other > 0.0 && remember {
                 let _ = fs::write(&cache_file, format!("{sig}\n{line}\n"));
             }
             return Ok(Pick { path: m.path.clone(), device, tps });
@@ -280,7 +362,7 @@ mod tests {
     use super::*;
 
     fn m(name: &str, gb: f64) -> Model {
-        Model { name: name.into(), path: PathBuf::from(name), gb }
+        Model { name: name.into(), path: PathBuf::from(name), gb, kv_bytes: None }
     }
     fn names(v: Vec<&Model>) -> String {
         v.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(",")
@@ -289,7 +371,64 @@ mod tests {
     #[test]
     fn need_matches_measured_4b_model() {
         // Stock 4.5 GB model at 32K: ~9.5 GB (measured ~9.9 GB on an RTX 5070).
-        assert_eq!((need_gb(4.5, 32768) * 10.0).round() / 10.0, 9.5);
+        assert_eq!((need_gb(&m("4b", 4.5), 32768) * 10.0).round() / 10.0, 9.5);
+        // From the header: the same KV as the measured model gives the same answer...
+        assert_eq!(need_gb(&Model { kv_bytes: Some(REF_KV_BYTES), ..m("4b", 4.5) }, 32768), need_gb(&m("4b", 4.5), 32768));
+        // ...and a Q4 of it needs the same context memory as the Q8, not less.
+        let q4 = Model { kv_bytes: Some(REF_KV_BYTES), ..m("4b-q4", 2.52) };
+        assert!((need_gb(&q4, 32768) - 2.52 - 0.5 - 32.0 * 0.14).abs() < 1e-9);
+    }
+
+    #[test]
+    fn kv_from_qwen35_header() {
+        use crate::model_header::{Header, Val};
+        // Qwen3.5-4B: 32 layers, attention on every 4th, 4 KV heads of 256 (K and V).
+        let kv = [
+            ("general.architecture", Val::Str("qwen35".into())),
+            ("qwen35.block_count", Val::Int(32)),
+            ("qwen35.full_attention_interval", Val::Int(4)),
+            ("qwen35.attention.head_count", Val::Int(16)),
+            ("qwen35.attention.head_count_kv", Val::Int(4)),
+            ("qwen35.attention.key_length", Val::Int(256)),
+            ("qwen35.attention.value_length", Val::Int(256)),
+        ];
+        let h = Header { kv: kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect() };
+        assert_eq!(kv_bytes(&h), Some(REF_KV_BYTES));
+        // A plain transformer (no interval, no key_length): every layer, embedding / heads per head.
+        let kv = [
+            ("general.architecture", Val::Str("llama".into())),
+            ("llama.block_count", Val::Int(32)),
+            ("llama.attention.head_count", Val::Int(32)),
+            ("llama.attention.head_count_kv", Val::Int(8)),
+            ("llama.embedding_length", Val::Int(4096)),
+        ];
+        let h = Header { kv: kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect() };
+        assert_eq!(kv_bytes(&h), Some((32 * 8 * (128 + 128) * 2) as f64)); // 4096 / 32 heads = 128
+    }
+
+    #[test]
+    fn split_models_listed_once_with_total_size() {
+        assert_eq!(split_part("big-Q4-00002-of-00003.gguf"), Some(("big-Q4", 2)));
+        assert_eq!(split_part("Qwen3.5-4B.Q8_0.gguf"), None);
+        let dir = std::env::temp_dir().join(format!("facts-split-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for (f, n) in [("big-00001-of-00002.gguf", 300), ("big-00002-of-00002.gguf", 700), ("small.gguf", 50)] {
+            fs::write(dir.join(f), vec![0u8; n]).unwrap();
+        }
+        let mut ms = list_models(&dir);
+        ms.sort_by(|a, b| a.name.cmp(&b.name));
+        let got: Vec<(&str, u64)> = ms.iter().map(|m| (m.name.as_str(), (m.gb * 1_073_741_824.0).round() as u64)).collect();
+        assert_eq!(got, vec![("big-00001-of-00002.gguf", 1000), ("small.gguf", 50)]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reads_registry_vram() {
+        let out = "\r\nHKEY_LOCAL_MACHINE\\...\\0000\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x2fc300000\r\n\r\n\
+                   HKEY_LOCAL_MACHINE\\...\\0001\r\n    HardwareInformation.qwMemorySize    REG_QWORD    0x20000000\r\n";
+        assert_eq!(max_reg_qword(out), 0x2fc300000);
+        assert_eq!(max_reg_qword("ERROR: nothing"), 0);
     }
 
     #[test]
