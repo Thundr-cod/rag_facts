@@ -726,7 +726,7 @@ pub struct Hit {
 /// anything else as Windows-1252 (older Windows editors; covers Latin-1 too).
 fn decode_text(b: &[u8]) -> String {
     let utf16 = |be: bool| {
-        let units = b[2..].chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+        let units = b[2..].as_chunks::<2>().0.iter().map(|&c| if be { u16::from_be_bytes(c) } else { u16::from_le_bytes(c) });
         char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect()
     };
     match b {
